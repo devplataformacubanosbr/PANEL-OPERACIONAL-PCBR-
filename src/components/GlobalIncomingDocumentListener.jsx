@@ -63,7 +63,7 @@ export const GlobalIncomingDocumentListener = () => {
               try {
                 const resp = await fetch(doc.url_archivo);
                 if (resp.ok) blob = await resp.blob();
-              } catch (_) {}
+              } catch  {}
             }
 
             if (!blob) {
@@ -113,7 +113,7 @@ export const GlobalIncomingDocumentListener = () => {
                   cliente_id: doc.cliente_id,
                   mensaje: `⚠️ Documento borroso recibido por WhatsApp para cliente #${doc.cliente_id}: ${motivo}. Solicitar reenvío nítido.`
                 });
-              } catch (_) {}
+              } catch  {}
 
               window.dispatchEvent(new CustomEvent('documentProcessed', { detail: { documentId: doc.id, blurry: true } }));
               return;

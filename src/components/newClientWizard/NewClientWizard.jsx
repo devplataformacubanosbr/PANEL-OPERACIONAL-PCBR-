@@ -338,7 +338,7 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     try {
       if (tramiteData.servicio.trim()) {
         const { pipeline_id, stage_id } = await resolveDefaultStage();
-        const newEntrada = await createEntrada({
+        await createEntrada({
           id_cliente: clientId,
           servicio: tramiteData.servicio,
           operario: tramiteData.operario,

@@ -50,7 +50,7 @@ try {
       }
     }
   }
-} catch (_err) {
+} catch  {
   // context directory might not exist yet
 }
 

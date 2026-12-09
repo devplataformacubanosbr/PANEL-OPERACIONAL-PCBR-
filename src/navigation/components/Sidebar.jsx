@@ -1,16 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   Users,
   MessageSquare,
   Shield,
-  X,
   LogOut,
   BookOpen,
   BarChart3,
   Settings,
   PanelLeftClose,
   PanelLeftOpen,
-  Sparkles,
   Bot
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -30,7 +28,7 @@ const orgInitials = (name) => {
 export default function Sidebar({
   currentView,
   isSidebarOpen,
-  setIsSidebarOpen,
+  setIsSidebarOpen: _setIsSidebarOpen,
   navigateToDashboard,
   navigateToClientsList,
   navigateToTeamChat,
@@ -41,7 +39,7 @@ export default function Sidebar({
 }) {
   const { userProfile, logout, isAdmin } = useAuth();
   const { organizationName, logoUrl } = useOrganization();
-  const { isAgentRunning, isProcessingNow, openControlCenter, isModalOpen } = useAutonomousAgent();
+  const { isAgentRunning, isProcessingNow, openControlCenter } = useAutonomousAgent();
 
   // Estado de expansión persistido en localStorage
   const [isExpanded, setIsExpanded] = useState(() => {

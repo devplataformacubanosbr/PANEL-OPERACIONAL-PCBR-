@@ -134,7 +134,7 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
           cliente_id: doc.cliente_id,
           mensaje: `⚠️ Documento borroso recibido para ${clientName} (#${doc.cliente_id}): ${motivo}. Solicitar reenvío nítido.`
         });
-      } catch (_) {}
+      } catch  {}
 
       const firstName = (clientName || '').split(' ')[0];
       const suggestedMessage = `Hola ${firstName ? firstName + ', ' : ''}la foto del documento que nos envió no se puede leer con claridad (${motivo.toLowerCase()}). Por favor, ¿podría enviarnos una foto más nítida, enfocada y con buena iluminación?`;
@@ -238,13 +238,18 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
     // Si falló sobre un documento específico, marcarlo como ERROR para no trabar el ciclo
     if (currentDoc?.id) {
       const errorName = `🚨 ERROR - ${currentDoc.nombre_archivo || 'Documento'}`;
-      await supabase.from('documentos_pendientes').update({ nombre_archivo: errorName }).eq('id', currentDoc.id).catch(() => {});
+      try {
+        const { error: markErr } = await supabase.from('documentos_pendientes').update({ nombre_archivo: errorName }).eq('id', currentDoc.id);
+        if (markErr) console.warn('No se pudo marcar el documento como ERROR:', markErr.message);
+      } catch (markEx) {
+        console.warn('No se pudo marcar el documento como ERROR:', markEx);
+      }
       try {
         await supabase.from('notificaciones_equipo').insert({
           cliente_id: currentDoc.cliente_id,
           mensaje: `🚨 Revisión manual: Error en documento #${currentDoc.id} (Cliente #${currentDoc.cliente_id}): ${err.message}`
         });
-      } catch (_) {}
+      } catch  {}
     }
 
     logCallback({
@@ -288,14 +293,14 @@ export async function autoExtractClientSignature(clientId, imageSource, clientNa
       srcUrl = await new Promise((res, rej) => {
         const r = new FileReader();
         r.onload = () => res(r.result);
-        r.onerror = rej;
+        r.onerror = () => rej(new Error('No se pudo leer el archivo de imagen para extraer firma.'));
         r.readAsDataURL(imageSource);
       });
     }
 
     await new Promise((resolve, reject) => {
       img.onload = resolve;
-      img.onerror = reject;
+      img.onerror = () => reject(new Error('No se pudo decodificar la imagen del documento.'));
       img.src = srcUrl;
     });
 
@@ -411,21 +416,45 @@ export async function autoExtractClientSignature(clientId, imageSource, clientNa
   }
 }
 
+// Cursor en memoria para no re-escanear siempre los mismos 10 clientes sin CPF
+let lastHarvestCursorId = null;
+
 // ── 3. RESCATAR Y VALIDAR DATOS DESDE CHATS DE WHATSAPP ─────────────────────
 export async function harvestNextClientChat(logCallback = () => {}) {
   try {
-    // Buscar un cliente con CPF vacío que tenga mensajes de chat
-    const { data: clients, error: cErr } = await supabase
+    // Buscar lote de clientes con CPF vacío avanzando con cursor
+    let query = supabase
       .from('clientes')
       .select('id, nombre, cpf, email')
-      .or('cpf.is.null,cpf.eq.""')
+      .or('cpf.is.null,cpf.eq.')
       .order('id', { ascending: false })
       .limit(10);
 
+    if (lastHarvestCursorId !== null) {
+      query = query.lt('id', lastHarvestCursorId);
+    }
+
+    let { data: clients, error: cErr } = await query;
     if (cErr) throw cErr;
+
+    // Si llegamos al final de la tabla, reiniciar cursor una vez
+    if ((!clients || clients.length === 0) && lastHarvestCursorId !== null) {
+      lastHarvestCursorId = null;
+      const retry = await supabase
+        .from('clientes')
+        .select('id, nombre, cpf, email')
+        .or('cpf.is.null,cpf.eq.')
+        .order('id', { ascending: false })
+        .limit(10);
+      if (retry.error) throw retry.error;
+      clients = retry.data;
+    }
+
     if (!clients || clients.length === 0) return { success: false, message: 'Todos los clientes ya tienen CPF o datos completos.' };
 
     for (const client of clients) {
+      lastHarvestCursorId = client.id;
+
       const { data: msgs, error: mErr } = await supabase
         .from('mensajes')
         .select('texto')
@@ -451,18 +480,22 @@ export async function harvestNextClientChat(logCallback = () => {}) {
       const emailMatches = fullChat.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
       const validEmail = emailMatches.length > 0 ? validateAndFormatEmail(emailMatches[0]) : null;
 
-      // 3. Buscar Dirección
+      // 3. Buscar Dirección (columna real en clientes es estado_federal, no estado)
       const address = parseBrazilianAddress(fullChat);
 
       const updates = {};
       if (validCpf && (!client.cpf || client.cpf.trim() === '')) updates.cpf = validCpf;
       if (validEmail && (!client.email || client.email.trim() === '')) updates.email = validEmail;
       if (address.cidade) updates.ciudad = address.cidade;
-      if (address.estado) updates.estado = address.estado;
+      if (address.estado) updates.estado_federal = address.estado;
       if (address.endereco) updates.direccion = `${address.endereco}, ${address.numero || 'S/N'}${address.cep ? ' - CEP ' + address.cep : ''}`;
 
       if (Object.keys(updates).length > 0) {
-        await supabase.from('clientes').update(updates).eq('id', client.id);
+        const { error: upErr } = await supabase.from('clientes').update(updates).eq('id', client.id);
+        if (upErr) {
+          console.warn('[autonomousAgentService] Error actualizando cliente desde chat:', upErr.message);
+          continue;
+        }
 
         logCallback({
           type: 'success',
@@ -487,8 +520,8 @@ export async function harvestNextClientChat(logCallback = () => {}) {
   }
 }
 
-// ── 4. EJECUTOR DE UNA RONDA COMPLETA DEL AGENTE (SINGLE CYCLE) ──────────────
-export async function runAgentCycle(settings = {}, logCallback = () => {}) {
+// ── 4. EJECUTOR DE UNA RONDA COMPLETA DEL AGENTE (SINGLE CYCLE CON WEB LOCK) ──
+async function runAgentCycleInternal(settings = {}, logCallback = () => {}) {
   const {
     autoOrganizeDocs = true,
     autoExtractSignatures = true,
@@ -499,6 +532,7 @@ export async function runAgentCycle(settings = {}, logCallback = () => {}) {
   if (autoOrganizeDocs) {
     const docRes = await processNextPendingDocument({ autoExtractSignatures }, logCallback);
     if (docRes.success) return { task: 'document_organized', details: docRes };
+    if (docRes.error) return { task: 'document_error', details: docRes };
   }
 
   // 2. Intentar cosechar datos de chat
@@ -508,6 +542,19 @@ export async function runAgentCycle(settings = {}, logCallback = () => {}) {
   }
 
   return { task: 'idle', message: 'No hay tareas pendientes en este ciclo.' };
+}
+
+export async function runAgentCycle(settings = {}, logCallback = () => {}) {
+  // Evitar que dos pestañas abiertas del mismo navegador procesen el mismo documento en paralelo
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request('pcbr_autopilot_agent_cycle', { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        return { task: 'idle', message: 'Ciclo en ejecución en otra pestaña.' };
+      }
+      return runAgentCycleInternal(settings, logCallback);
+    });
+  }
+  return runAgentCycleInternal(settings, logCallback);
 }
 
 // ── 5. OBTENER COLA DE PRÓXIMAS TAREAS (BACKLOG) ─────────────────────────────

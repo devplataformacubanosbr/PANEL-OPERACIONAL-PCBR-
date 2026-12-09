@@ -58,14 +58,14 @@ let sqlContent = '';
 let appJsContent = '';
 let utilsJsContent = '';
 
-try { appContent = fs.readFileSync(path.resolve(operDir, 'src/App.jsx'), 'utf8'); } catch (_e) {}
-try { clientListContent = fs.readFileSync(clientListViewPath, 'utf8'); } catch (_e) {}
-try { supabaseClientContent = fs.readFileSync(supabaseClientPath, 'utf8'); } catch (_e) {}
-try { aiServiceContent = fs.readFileSync(aiServicePath, 'utf8'); } catch (_e) {}
-try { workflowContent = fs.readFileSync(workflowPath, 'utf8'); } catch (_e) {}
-try { sqlContent = fs.readFileSync(setupSqlPath, 'utf8'); } catch (_e) {}
-try { appJsContent = fs.readFileSync(appJsPath, 'utf8'); } catch (_e) {}
-try { utilsJsContent = fs.readFileSync(utilsJsPath, 'utf8'); } catch (_e) {}
+try { appContent = fs.readFileSync(path.resolve(operDir, 'src/App.jsx'), 'utf8'); } catch  {}
+try { clientListContent = fs.readFileSync(clientListViewPath, 'utf8'); } catch  {}
+try { supabaseClientContent = fs.readFileSync(supabaseClientPath, 'utf8'); } catch  {}
+try { aiServiceContent = fs.readFileSync(aiServicePath, 'utf8'); } catch  {}
+try { workflowContent = fs.readFileSync(workflowPath, 'utf8'); } catch  {}
+try { sqlContent = fs.readFileSync(setupSqlPath, 'utf8'); } catch  {}
+try { appJsContent = fs.readFileSync(appJsPath, 'utf8'); } catch  {}
+try { utilsJsContent = fs.readFileSync(utilsJsPath, 'utf8'); } catch  {}
 
 // Decode JWT to inspect role
 function isServiceRoleJwt(token) {
@@ -75,7 +75,7 @@ function isServiceRoleJwt(token) {
     const payloadJson = Buffer.from(parts[1], 'base64').toString('utf8');
     const payload = JSON.parse(payloadJson);
     return payload.role === 'service_role';
-  } catch (_e) {
+  } catch  {
     return false;
   }
 }
@@ -572,11 +572,11 @@ const tests = [
               content.includes('cls')) {
             return true;
           }
-          if (/^[a-zA-Z0-9_\s'"(\)]+$/.test(content)) {
+          if (/^[a-zA-Z0-9_\s'"()]+$/.test(content)) {
             return true;
           }
           // Whitelist safe length properties ending in .length (e.g. detail.columns.length)
-          if (/^[a-zA-Z0-9_\s'"(\).]+\.length$/.test(content)) {
+          if (/^[a-zA-Z0-9_\s'"().]+\.length$/.test(content)) {
             return true;
           }
           return false;

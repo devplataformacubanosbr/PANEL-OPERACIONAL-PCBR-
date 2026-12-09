@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import ReactQuill from 'react-quill-new';
-import 'react-quill/dist/quill.snow.css';
+import 'react-quill-new/dist/quill.snow.css';
 import { X, Save, Copy, Check, Loader2 } from 'lucide-react';
 
 export default function HtmlTemplateBuilder({ onClose, onSaved }) {

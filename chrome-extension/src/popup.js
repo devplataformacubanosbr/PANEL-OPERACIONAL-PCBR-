@@ -1,4 +1,4 @@
-document.addEventListener('DOMContentLoaded', () => {
+﻿document.addEventListener('DOMContentLoaded', () => {
   const supaUrlInput = document.getElementById('supaUrl');
   const supaKeyInput = document.getElementById('supaKey');
   const groqKeyInput = document.getElementById('groqKey');
@@ -245,7 +245,7 @@ document.addEventListener('DOMContentLoaded', () => {
           btn.style.padding = '8px 10px';
           btn.style.fontSize = '12px';
           btn.style.textAlign = 'left';
-          btn.innerHTML = `<span style="color:var(--text-muted); margin-right:4px;">${rel.tipo_relacion || 'Familiar'}:</span> ${rel.nombre}`;
+          btn.innerHTML = `<span style="color:var(--text-muted); margin-right:4px;">${escapeHtml(rel.tipo_relacion || 'Familiar')}:</span> ${escapeHtml(rel.nombre)}`;
           btn.onclick = () => {
              // Treat the relative as a new client selection
              handleClientSelect({ id: rel.id, nombre: rel.nombre });
@@ -379,10 +379,10 @@ document.addEventListener('DOMContentLoaded', () => {
           const div = document.createElement('div');
           div.className = 'client-item';
           div.innerHTML = `
-            <div class="client-name">${client.nombre}</div>
+            <div class="client-name">${escapeHtml(client.nombre)}</div>
             <div class="client-cpf">
               <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
-              ${client.cpf || 'Sin CPF'} • ${client.telefono || 'Sin Tel'}
+              ${escapeHtml(client.cpf || 'Sin CPF')} • ${escapeHtml(client.telefono || 'Sin Tel')}
             </div>
           `;
           div.addEventListener('click', () => handleClientSelect(client));

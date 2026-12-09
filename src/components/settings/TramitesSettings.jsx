@@ -25,7 +25,7 @@ export default function TramitesSettings() {
       // Las filas fastop_tipo son contenedores internos (ej. checklists de PDF
       // Único), no trámites facturables reales -- se gestionan desde FastOp.
       setTramites(data.filter(t => !t.fastop_tipo));
-    } catch (_error) {
+    } catch  {
       toast.error('Error al cargar operaciones');
     } finally {
       setLoading(false);
@@ -48,7 +48,7 @@ export default function TramitesSettings() {
       toast.success('Operación actualizada');
       setEditingId(null);
       loadTramites();
-    } catch (_error) {
+    } catch  {
       toast.error('Error al actualizar');
     } finally {
       setSaving(false);
@@ -64,7 +64,7 @@ export default function TramitesSettings() {
       setIsAdding(false);
       setNewForm({ nombre: '', codigo: '', costo: 0 });
       loadTramites();
-    } catch (_error) {
+    } catch  {
       toast.error('Error al crear operación');
     } finally {
       setSaving(false);

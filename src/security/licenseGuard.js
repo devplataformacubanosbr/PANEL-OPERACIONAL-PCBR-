@@ -55,7 +55,7 @@ export function checkLicenseIntegrity() {
     if (typeof window !== 'undefined' && window.top !== window.self) {
       window.top.location = window.self.location.href;
     }
-  } catch (_err) {
+  } catch  {
     // Si salta SecurityError por cross-origin, significa que está incrustado en un dominio ajeno
     renderLicenseBlockedScreen('Incrustación no autorizada detectada (Anti-Iframe / Clickjacking)');
     return false;

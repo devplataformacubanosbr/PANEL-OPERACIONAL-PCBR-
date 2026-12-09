@@ -160,7 +160,7 @@ export default function SignatureExtractorModal({ client, documents = [], initia
     try {
       const { base64 } = await convertPdfPageToImageBase64(pdfArrayBuffer, newPage, 2.5);
       setSrc(base64);
-    } catch (err) {
+    } catch  {
       toast.error('Error al renderizar página del PDF');
     } finally {
       setLoadingDoc(false);

@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+﻿import { createClient } from '@supabase/supabase-js';
 
 // ============================================================================
 // CONFIGURACIÓN: ¡LLENA ESTOS DATOS ANTES DE EJECUTAR!
@@ -6,11 +6,11 @@ import { createClient } from '@supabase/supabase-js';
 
 // 1. SUPABASE VIEJO (SAAS) - De donde sacaremos los archivos
 const OLD_SUPABASE_URL = 'https://rcqkmaxkuxllcyjzqbvn.supabase.co';
-const OLD_SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJjcWttYXhrdXhsbGN5anpxYnZuIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4MDYzNTc3NCwiZXhwIjoyMDk2MjExNzc0fQ.Gwr_2NxAPbt1i0y7FpJCZGmpJdfGQl-NRUzngrSRk8A';
+const OLD_SERVICE_ROLE_KEY = process.env.OLD_SERVICE_ROLE_KEY; // definir en el entorno, NUNCA en el codigo
 
 // 2. SUPABASE NUEVO (PCBR) - A donde subiremos los archivos
 const NEW_SUPABASE_URL = 'https://kxtshulqjkkgcrxhegiv.supabase.co'; // Ya puesto según tu .env
-const NEW_SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt4dHNodWxxamtrZ2NyeGhlZ2l2Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4MjIxMDA2MCwiZXhwIjoyMDk3Nzg2MDYwfQ.W1GNE3fZ2PAxzPD7X_ZeIh7_e2tLO4AeeLRun6uAMRo';
+const NEW_SERVICE_ROLE_KEY = process.env.NEW_SERVICE_ROLE_KEY; // definir en el entorno, NUNCA en el codigo
 
 // Nombre del bucket a migrar
 const BUCKET_DOCS = 'documentos_operacionales';

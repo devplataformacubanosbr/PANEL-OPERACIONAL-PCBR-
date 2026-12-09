@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../../../shared/config/supabaseClient';
 
 const NotificationContext = createContext(null);
@@ -9,37 +9,65 @@ export const NotificationProvider = ({ children }) => {
 
   // Fetch initial notifications
   useEffect(() => {
+    let cancelled = false;
+
     const fetchNotifs = async () => {
-      const { data } = await supabase
-        .from('notificaciones_equipo')
-        .select('*')
-        .eq('leida', false)
-        .order('creado_en', { ascending: false })
-        .limit(20);
-      if (data) setNotificaciones(data);
+      try {
+        const { data, error } = await supabase
+          .from('notificaciones_equipo')
+          .select('*')
+          .eq('leida', false)
+          .order('creado_en', { ascending: false })
+          .limit(25);
+        if (error) {
+          console.error('[NotificationContext] Error cargando notificaciones:', error);
+          return;
+        }
+        if (!cancelled && data) {
+          setNotificaciones(data);
+        }
+      } catch (err) {
+        console.error('[NotificationContext] Error de red cargando notificaciones:', err);
+      }
     };
     fetchNotifs();
 
-    // Subscribe to new notifications in real-time
+    // Subscribe to new notifications in real-time (deduplicated)
     const channel = supabase
       .channel('global_notifs')
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notificaciones_equipo' }, (payload) => {
-        setNotificaciones(prev => [payload.new, ...prev]);
+        const incoming = payload?.new;
+        if (!incoming || incoming.leida) return;
+        setNotificaciones(prev => {
+          if (prev.some(n => n.id === incoming.id)) return prev;
+          return [incoming, ...prev].slice(0, 50);
+        });
       })
       .subscribe();
 
     return () => {
+      cancelled = true;
       supabase.removeChannel(channel);
     };
   }, []);
 
   const markNotifAsRead = useCallback(async (id) => {
-    // 1. Remove from UI
-    setNotificaciones(prev => prev.filter(n => n.id !== id));
-    // 2. Mark in DB
-    await supabase.from('notificaciones_equipo').update({ leida: true }).eq('id', id);
-    // 3. Close menu
+    let removedItem = null;
+    setNotificaciones(prev => {
+      removedItem = prev.find(n => n.id === id) || null;
+      return prev.filter(n => n.id !== id);
+    });
     setShowNotifMenu(false);
+
+    try {
+      const { error } = await supabase.from('notificaciones_equipo').update({ leida: true }).eq('id', id);
+      if (error) throw error;
+    } catch (err) {
+      console.error('[NotificationContext] Error marcando notificación como leída:', err);
+      if (removedItem) {
+        setNotificaciones(prev => (prev.some(n => n.id === removedItem.id) ? prev : [removedItem, ...prev]));
+      }
+    }
   }, []);
 
   const toggleNotifMenu = useCallback(() => {
@@ -50,13 +78,13 @@ export const NotificationProvider = ({ children }) => {
     setShowNotifMenu(false);
   }, []);
 
-  const value = {
+  const value = useMemo(() => ({
     notificaciones,
     showNotifMenu,
     markNotifAsRead,
     toggleNotifMenu,
     closeNotifMenu,
-  };
+  }), [notificaciones, showNotifMenu, markNotifAsRead, toggleNotifMenu, closeNotifMenu]);
 
   return (
     <NotificationContext.Provider value={value}>

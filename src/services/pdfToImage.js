@@ -1,6 +1,4 @@
-import * as pdfjsLib from 'pdfjs-dist';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+import { pdfjsLib } from '../utils/pdfjs';
 
 /**
  * Obtiene el total de páginas de un archivo PDF (File o ArrayBuffer/Uint8Array)

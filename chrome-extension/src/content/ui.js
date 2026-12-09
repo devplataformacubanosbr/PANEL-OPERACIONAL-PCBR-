@@ -250,7 +250,7 @@ export function showContextMenuForInput(input, clientData) {
       if (dirObj.cidade) displayData.ciudad = dirObj.cidade;
       if (dirObj.estado) displayData.estado = dirObj.estado;
       delete displayData.direccion;
-    } catch (e) {}
+    } catch  {}
   }
 
   currentlyFocusedInput = input;

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 
 const AVAILABLE_VARS = [
   '{nombre}', '{cpf}', '{email}', '{telefono}', 

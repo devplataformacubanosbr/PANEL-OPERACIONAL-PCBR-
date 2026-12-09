@@ -9,7 +9,7 @@
  */
 
 import { supabase } from '../supabaseClient';
-import { PDFDocument, rgb, StandardFonts, PDFName, PDFBool } from 'pdf-lib';
+import { PDFDocument, rgb, StandardFonts, PDFName } from 'pdf-lib';
 import { resizeImageToBase64 } from '../utils/canvasUtils';
 
 const BUCKET = 'documentos_operacionales';
@@ -523,7 +523,7 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
             } else if (typeof field.select === 'function') {
               try {
                 field.select(safeValue);
-              } catch (_e) {
+              } catch  {
                 console.warn(`No se pudo seleccionar ${safeValue} en el campo ${mapping.pdfFieldName}`);
               }
             } else if (typeof field.check === 'function') {
@@ -591,11 +591,13 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
              imgBytes = await fetch(sig.url).then(r => r.arrayBuffer());
           }
           
+          const byteArr = imgBytes instanceof Uint8Array ? imgBytes : new Uint8Array(imgBytes);
+          const isPngMagic = byteArr.length > 4 && byteArr[0] === 0x89 && byteArr[1] === 0x50 && byteArr[2] === 0x4E && byteArr[3] === 0x47;
           let embeddedImage;
-          if (sig.url.includes('png') || sig.url.startsWith('data:image/png')) {
-             embeddedImage = await pdfDoc.embedPng(imgBytes);
+          if (isPngMagic || sig.url.startsWith('data:image/png')) {
+             embeddedImage = await pdfDoc.embedPng(byteArr);
           } else {
-             embeddedImage = await pdfDoc.embedJpg(imgBytes);
+             embeddedImage = await pdfDoc.embedJpg(byteArr);
           }
           
           const targetPage = pages[sig.page || 0];
@@ -717,13 +719,13 @@ export async function getPDFFormFields(templateUrl) {
             tooltip = tu.decodeText();
           }
         }
-      } catch (_e) {
+      } catch  {
         // Ignorar errores al intentar leer el tooltip
       }
 
       // Intentamos limpiar un poco el nombre si tiene caracteres nulos
       const rawName = f.getName();
-      const cleanName = rawName.replace(/\x00/g, '');
+      const cleanName = rawName.split('\0').join('');
 
       return {
         name: rawName, 
@@ -875,13 +877,7 @@ export function getClientFieldValue(clientData, fieldId) {
 // Helper: renderizar página de PDF como imagen
 // ──────────────────────────────────────────────
 export async function renderPdfPageAsImage(url, pageNum = 1, scale = 2) {
-  // Usar la instancia estática de pdfjs-dist ya configurada por pdfToImage.js
-  const pdfjsLib = await import('pdfjs-dist');
-
-  // El worker ya se configura en pdfToImage.js, pero aseguramos que esté
-  if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
-  }
+  const { pdfjsLib } = await import('../utils/pdfjs');
 
   const loadingTask = pdfjsLib.getDocument({ 
     url, 
@@ -971,10 +967,7 @@ function applyScanTextureToCanvas(sourceCanvas) {
  * @returns {Promise<Blob>} Nuevo PDF (application/pdf)
  */
 export async function applyScannedLook(pdfBytes) {
-  const pdfjsLib = await import('pdfjs-dist');
-  if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
-  }
+  const { pdfjsLib } = await import('../utils/pdfjs');
 
   const data = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
   const loadingTask = pdfjsLib.getDocument({ data });
@@ -1131,15 +1124,14 @@ export async function printDocumentBlob(blob, title = 'documento') {
 }
 
 // ──────────────────────────────────────────────
-// 6. Generar Documento (.docx)
+// 6. Generar Documento (.docx) — carga diferida de librerías Word
 // ──────────────────────────────────────────────
-import PizZip from 'pizzip';
-import Docxtemplater from 'docxtemplater';
-import { saveAs } from 'file-saver';
-import html2pdf from 'html2pdf.js';
-
 export async function getDocxFields(templateUrl) {
   try {
+    const [{ default: PizZip }, { default: Docxtemplater }] = await Promise.all([
+      import('pizzip'),
+      import('docxtemplater'),
+    ]);
     const templateBytes = await fetchTemplateBytes(templateUrl);
     const zip = new PizZip(templateBytes);
     const doc = new Docxtemplater(zip, {
@@ -1206,7 +1198,12 @@ export async function getDocxFields(templateUrl) {
 
 export async function generateFilledDocx(templateUrl, clientData, templateName, mappings = [], overrides = {}) {
   try {
-    const templateBytes = await fetch(templateUrl).then(r => r.arrayBuffer());
+    const [{ default: PizZip }, { default: Docxtemplater }, { saveAs }, templateBytes] = await Promise.all([
+      import('pizzip'),
+      import('docxtemplater'),
+      import('file-saver'),
+      fetchTemplateBytes(templateUrl),
+    ]);
     const zip = new PizZip(templateBytes);
     const doc = new Docxtemplater(zip, {
       paragraphLoop: true,
@@ -1282,18 +1279,33 @@ export async function generateFilledDocx(templateUrl, clientData, templateName, 
 // ──────────────────────────────────────────────
 // 7. Generar Documento (HTML a PDF)
 // ──────────────────────────────────────────────
+const escapeHtmlValue = (raw) => String(raw ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+const escapeRegexLiteral = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export async function generateFilledHtmlPdf(templateUrl, clientData, templateName) {
   try {
-    let htmlContent = await fetch(templateUrl).then(r => r.text());
+    const [{ default: html2pdf }, { default: DOMPurify }, rawHtml] = await Promise.all([
+      import('html2pdf.js'),
+      import('dompurify'),
+      fetch(templateUrl).then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status} al descargar plantilla HTML`);
+        return r.text();
+      }),
+    ]);
+    let htmlContent = rawHtml;
 
-    // Incluye fijos, migratorios y dinámicos (Configuración > Campos Base) —
-    // antes solo se reemplazaban los tags {{...}} de AVAILABLE_CLIENT_FIELDS,
-    // así que un {{campo_personalizado}} en el HTML quedaba sin completar.
+    // Incluye fijos, migratorios y dinámicos (Configuración > Campos Base)
     const availableFields = await getExtendedClientFields();
     availableFields.forEach(field => {
-      const val = getClientFieldValue(clientData, field.id) || '';
-      const regex = new RegExp(`{{${field.id}}}`, 'g');
-      htmlContent = htmlContent.replace(regex, val);
+      const val = escapeHtmlValue(getClientFieldValue(clientData, field.id) || '');
+      const regex = new RegExp(`\\{\\{${escapeRegexLiteral(field.id)}\\}\\}`, 'g');
+      htmlContent = htmlContent.replace(regex, () => val);
     });
 
     if (clientData.direccion) {
@@ -1303,14 +1315,14 @@ export async function generateFilledHtmlPdf(templateUrl, clientData, templateNam
       }
       const dirFields = ['endereco', 'numero', 'bairro', 'cidade', 'estado', 'cep'];
       dirFields.forEach(k => {
-        const val = dir[k] || '';
-        const regex = new RegExp(`{{direccion.${k}}}`, 'g');
-        htmlContent = htmlContent.replace(regex, val);
+        const val = escapeHtmlValue(dir[k] || '');
+        const regex = new RegExp(`\\{\\{direccion\\.${escapeRegexLiteral(k)}\\}\\}`, 'g');
+        htmlContent = htmlContent.replace(regex, () => val);
       });
     }
 
     const tempDiv = document.createElement('div');
-    tempDiv.innerHTML = htmlContent;
+    tempDiv.innerHTML = DOMPurify.sanitize(htmlContent);
     tempDiv.style.padding = '20px';
     tempDiv.style.width = '210mm';
     tempDiv.style.boxSizing = 'border-box';

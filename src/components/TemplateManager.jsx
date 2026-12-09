@@ -39,9 +39,6 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
   const [isTemplateExpanded, setIsTemplateExpanded] = useState(defaultExpanded);
   const [searchQuery, _setSearchQuery] = useState('');
 
-  // Thumbnails cache (No longer used in UI, but kept for compatibility if needed)
-  const [thumbnails, setThumbnails] = useState({});
-
   // FastOp: acciones rápidas sobre el cliente. "PDF Único" es la primera —
   // sus variantes viven en tramites_catalogo (fastop_tipo='pdf_unico') y se
   // administran 100% desde GestionarFastopAccionesModal, sin tocar código.
@@ -116,21 +113,12 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
 
   const fetchTemplates = useCallback(async () => {
     setLoading(true);
-    const { getTemplates, renderPdfPageAsImage } = await import('../services/templateService');
-    const { data } = await getTemplates();
-    setTemplates(data);
-    setLoading(false);
-
-    // Generate thumbnails for PDFs (kept logic but not rendering them)
-    for (const t of data) {
-      if (t.tipo_contenido === 'application/pdf' && !thumbnails[t.id]) {
-        try {
-          const img = await renderPdfPageAsImage(t.url_archivo, 1, 0.5);
-          setThumbnails(prev => ({ ...prev, [t.id]: img }));
-        } catch (err) {
-          console.warn('Thumbnail error for', t.nombre, err);
-        }
-      }
+    try {
+      const { getTemplates } = await import('../services/templateService');
+      const { data } = await getTemplates();
+      setTemplates(data || []);
+    } finally {
+      setLoading(false);
     }
   }, []);
 

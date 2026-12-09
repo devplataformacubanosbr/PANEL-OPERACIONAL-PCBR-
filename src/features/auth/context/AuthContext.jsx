@@ -1,9 +1,9 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { supabase } from '../../../shared/config/supabaseClient';
 
 const AuthContext = createContext(null);
 
-const PROFILE_MISSING_MESSAGE = 'Tu perfil o tu organización ya no existen. Contacta a tu administrador.';
+const PROFILE_MISSING_MESSAGE = 'Tu perfil de usuario no existe o fue desactivado. Contacta a tu administrador.';
 
 export const AuthProvider = ({ children }) => {
   const [session, setSession] = useState(null);
@@ -19,22 +19,44 @@ export const AuthProvider = ({ children }) => {
   // cuenta sin organización no pueda quedarse ni volver a loguearse.
   // authError queda seteado para que la UI muestre por qué, en vez de
   // devolver silenciosamente a la pantalla de login sin explicación.
+  const lastProfileFetchUserIdRef = useRef(null);
+
   const fetchProfile = useCallback(async (userId) => {
     setProfileLoading(true);
-    const { data, error } = await supabase.from('perfiles').select('*').eq('id', userId).single();
-    if (error || !data) {
-      if (error && error.code !== 'PGRST116') {
-        console.error('Error fetching user profile:', error);
+    try {
+      const { data, error } = await supabase.from('perfiles').select('*').eq('id', userId).maybeSingle();
+
+      // Si cambió de usuario mientras esperaba la respuesta, descartar resultado obsoleto
+      if (lastProfileFetchUserIdRef.current && lastProfileFetchUserIdRef.current !== userId) {
+        return null;
       }
-      await supabase.auth.signOut();
-      setUserProfile(null);
-      setAuthError(PROFILE_MISSING_MESSAGE);
+
+      if (error) {
+        console.error('Error fetching user profile:', error);
+        // No cerrar sesión ante un fallo temporal de red; solo informar
+        setAuthError('Error de conexión al cargar tu perfil. Verifica tu internet y recarga.');
+        setProfileLoading(false);
+        return null;
+      }
+
+      if (!data) {
+        await supabase.auth.signOut();
+        setUserProfile(null);
+        setAuthError(PROFILE_MISSING_MESSAGE);
+        setProfileLoading(false);
+        return null;
+      }
+
+      setAuthError(null);
+      setUserProfile(data);
+      setProfileLoading(false);
+      return data;
+    } catch (err) {
+      console.error('Exception fetching user profile:', err);
+      setAuthError('Error de red al verificar tu perfil. Intenta nuevamente.');
       setProfileLoading(false);
       return null;
     }
-    setUserProfile(data);
-    setProfileLoading(false);
-    return data;
   }, []);
 
   // Supabase re-emite sesión (mismo access_token) en más casos de los que
@@ -56,6 +78,9 @@ export const AuthProvider = ({ children }) => {
       if (session?.provider_token) {
         localStorage.setItem('google_provider_token', session.provider_token);
       }
+      setLoading(false);
+    }).catch((err) => {
+      console.error('Error obteniendo la sesión inicial:', err);
       setLoading(false);
     });
 
@@ -95,7 +120,6 @@ export const AuthProvider = ({ children }) => {
   // deduplicación de arriba) por si algún evento futuro vuelve a colar un
   // `session` nuevo para el mismo usuario — evita repetir el fetch del perfil
   // y el parpadeo de loading que eso producía.
-  const lastProfileFetchUserIdRef = useRef(null);
   useEffect(() => {
     if (session) {
       if (lastProfileFetchUserIdRef.current !== session.user.id) {
@@ -170,7 +194,7 @@ export const AuthProvider = ({ children }) => {
     }
   }, []);
 
-  const value = {
+  const value = useMemo(() => ({
     session,
     loading: loading || (!!session && profileLoading),
     userProfile,
@@ -181,7 +205,7 @@ export const AuthProvider = ({ children }) => {
     isAuthenticated: !!session && !!userProfile,
     isAdmin: userProfile?.rol === 'admin' || userProfile?.rol === 'admin_plus',
     userId: session?.user?.id || null,
-  };
+  }), [session, loading, profileLoading, userProfile, login, loginWithGoogle, logout, authError]);
 
   return (
     <AuthContext.Provider value={value}>

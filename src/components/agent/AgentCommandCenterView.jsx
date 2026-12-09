@@ -14,20 +14,15 @@ import {
   Clock,
   ExternalLink,
   Copy,
-  ChevronRight,
   ArrowRight,
-  ShieldAlert,
   Sliders,
   Sparkles,
   Search,
-  Filter,
-  Eye,
   Trash2,
-  Layers,
   Inbox
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { useAutonomousAgent } from '../../context/AutonomousAgentContext';
+import { useAutonomousAgent, useAgentCountdown } from '../../context/AutonomousAgentContext';
 
 export default function AgentCommandCenterView({ onNavigateToClient }) {
   const {
@@ -38,19 +33,17 @@ export default function AgentCommandCenterView({ onNavigateToClient }) {
     upcomingQueue = [],
     totalPendingCount = 0,
     currentActivity,
-    countdown,
     settings,
     startAgent,
     pauseAgent,
-    toggleAgent,
     executeCycle,
     runBatchNow,
     refreshQueue,
     updateSettings,
     clearRichHistory,
-    clearExceptions,
-    openControlCenter
+    clearExceptions
   } = useAutonomousAgent();
+  const countdown = useAgentCountdown();
 
   const [filterType, setFilterType] = useState('all'); // 'all' | 'docs' | 'signatures' | 'families' | 'chats' | 'exceptions'
   const [searchQuery, setSearchQuery] = useState('');

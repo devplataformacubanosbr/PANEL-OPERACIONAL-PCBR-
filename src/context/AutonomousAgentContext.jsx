@@ -1,13 +1,12 @@
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import toast from 'react-hot-toast';
 import {
   runAgentCycle,
-  processNextPendingDocument,
-  harvestNextClientChat,
   getUpcomingQueue
 } from '../services/autonomousAgentService.js';
 
 const AutonomousAgentContext = createContext(null);
+const AgentCountdownContext = createContext(0);
 
 const DEFAULT_SETTINGS = {
   autoOrganizeDocs: true,
@@ -88,21 +87,36 @@ export const AutonomousAgentProvider = ({ children }) => {
 
   const inCycleRef = useRef(false);
 
-  // Guardar estadísticas cuando cambien
+  // Guardar estadísticas cuando cambien (con protección QuotaExceeded)
   useEffect(() => {
-    localStorage.setItem('app_autopilot_stats', JSON.stringify(stats));
+    try {
+      localStorage.setItem('app_autopilot_stats', JSON.stringify(stats));
+    } catch {
+      // Ignorar si localStorage está lleno o restringido
+    }
   }, [stats]);
 
   // Guardar configuración cuando cambie
   useEffect(() => {
-    localStorage.setItem('app_autopilot_settings', JSON.stringify(settings));
+    try {
+      localStorage.setItem('app_autopilot_settings', JSON.stringify(settings));
+    } catch {
+      // Ignorar si localStorage está lleno o restringido
+    }
   }, [settings]);
 
-  // Guardar historial rico
+  // Guardar historial rico sin cadenas base64 pesadas que agoten localStorage (5MB)
   useEffect(() => {
     try {
-      localStorage.setItem('app_autopilot_rich_history', JSON.stringify(richHistory.slice(0, 50)));
-    } catch (_) {}
+      const compactHistory = richHistory.slice(0, 50).map(item => {
+        if (!item || typeof item !== 'object') return item;
+        const { signatureBase64: _sig, previewBase64: _prev, ...rest } = item;
+        return rest;
+      });
+      localStorage.setItem('app_autopilot_rich_history', JSON.stringify(compactHistory));
+    } catch {
+      // Ignorar QuotaExceededError
+    }
   }, [richHistory]);
 
   // Actualizar cola de próximas tareas
@@ -113,7 +127,7 @@ export const AutonomousAgentProvider = ({ children }) => {
         setUpcomingQueue(res.items);
         setTotalPendingCount(res.totalPending);
       }
-    } catch (_) {}
+    } catch  {}
   }, []);
 
   // Helper para añadir logs en tiempo real
@@ -245,19 +259,27 @@ export const AutonomousAgentProvider = ({ children }) => {
     for (let i = 0; i < count; i++) {
       try {
         const res = await executeCycle();
-        if (res && res.task !== 'idle') {
+        if (res === null) {
+          addLog({ type: 'info', message: '⏳ El agente ya está ejecutando un ciclo; lote interrumpido.' });
+          break;
+        }
+        if (res.task !== 'idle') {
           processed++;
           await new Promise(r => setTimeout(r, 1200));
         } else {
           addLog({ type: 'info', message: '✨ Cola vacía: no hay más documentos pendientes por procesar.' });
           break;
         }
-      } catch (err) {
+      } catch  {
         break;
       }
     }
 
-    toast.success(`Lote completado: ${processed} tareas procesadas con éxito.`);
+    if (processed > 0) {
+      toast.success(`Lote completado: ${processed} tareas procesadas con éxito.`);
+    } else {
+      toast('Lote finalizado: no se procesó ninguna tarea.');
+    }
   };
 
   // ── INICIALIZACIÓN Y COUNTDOWN ──────────────────────────────────────────────
@@ -272,17 +294,18 @@ export const AutonomousAgentProvider = ({ children }) => {
     }
 
     const timer = setInterval(() => {
-      setCountdown(prev => {
-        if (prev <= 1) {
-          executeCycle();
-          return settings.cycleIntervalSecs || 15;
-        }
-        return prev - 1;
-      });
+      // Updater puro: solo decrementa. El ciclo se dispara en el efecto de abajo.
+      setCountdown(prev => (prev > 0 ? prev - 1 : 0));
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [isAgentRunning, settings.cycleIntervalSecs, executeCycle]);
+  }, [isAgentRunning, settings.cycleIntervalSecs]);
+
+  useEffect(() => {
+    if (isAgentRunning && countdown <= 0 && !inCycleRef.current) {
+      executeCycle();
+    }
+  }, [isAgentRunning, countdown, executeCycle]);
 
   const updateSettings = (newSettings) => {
     setSettings(prev => ({ ...prev, ...newSettings }));
@@ -309,39 +332,49 @@ export const AutonomousAgentProvider = ({ children }) => {
     toast.success('Bandeja de casos para revisión limpiada.');
   }, []);
 
+  // El valor se memoiza SIN countdown: así los consumidores no se re-renderizan cada segundo.
+  // Las funciones dependen solo de los estados listados, que ya forman parte de las deps.
+  const contextValue = useMemo(() => ({
+    isAgentRunning,
+    isProcessingNow,
+    stats,
+    recentLogs,
+    richHistory,
+    upcomingQueue,
+    totalPendingCount,
+    currentActivity,
+    settings,
+    isModalOpen,
+    setIsModalOpen,
+    startAgent,
+    pauseAgent,
+    toggleAgent,
+    executeCycle,
+    runBatchNow,
+    refreshQueue,
+    updateSettings,
+    clearLogs,
+    clearRichHistory,
+    clearExceptions,
+    openControlCenter: () => setIsModalOpen(true),
+    closeControlCenter: () => setIsModalOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [
+    isAgentRunning, isProcessingNow, stats, recentLogs, richHistory, upcomingQueue,
+    totalPendingCount, currentActivity, settings, isModalOpen, executeCycle,
+    refreshQueue, clearExceptions
+  ]);
+
   return (
-    <AutonomousAgentContext.Provider
-      value={{
-        isAgentRunning,
-        isProcessingNow,
-        stats,
-        recentLogs,
-        richHistory,
-        upcomingQueue,
-        totalPendingCount,
-        currentActivity,
-        countdown,
-        settings,
-        isModalOpen,
-        setIsModalOpen,
-        startAgent,
-        pauseAgent,
-        toggleAgent,
-        executeCycle,
-        runBatchNow,
-        refreshQueue,
-        updateSettings,
-        clearLogs,
-        clearRichHistory,
-        clearExceptions,
-        openControlCenter: () => setIsModalOpen(true),
-        closeControlCenter: () => setIsModalOpen(false)
-      }}
-    >
-      {children}
+    <AutonomousAgentContext.Provider value={contextValue}>
+      <AgentCountdownContext.Provider value={countdown}>
+        {children}
+      </AgentCountdownContext.Provider>
     </AutonomousAgentContext.Provider>
   );
 };
+
+export const useAgentCountdown = () => useContext(AgentCountdownContext);
 
 export const useAutonomousAgent = () => {
   const ctx = useContext(AutonomousAgentContext);

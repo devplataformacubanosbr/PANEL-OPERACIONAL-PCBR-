@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { FileText, Copy, Trash2, Eye, Plus, CheckCircle, ExternalLink, ChevronDown, ChevronUp } from 'lucide-react';
+import { FileText, Copy, Trash2, Eye, CheckCircle, ExternalLink, ChevronDown, ChevronUp } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { deleteFormulario, updateFormulario } from '../services/formulariosService';
 import { updateCliente } from '../services/clientesService';

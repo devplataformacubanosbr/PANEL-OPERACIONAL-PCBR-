@@ -82,7 +82,7 @@ export default function ClientViewExtractionModal({
               tipo_relacion: 'Familiar',
               descripcion: 'Familiar vinculado al mover documento'
             });
-          } catch (_) {}
+          } catch  {}
         }
         // Aplicar datos faltantes al cliente destino
         await applyExtractedDataToClient({
@@ -179,7 +179,7 @@ export default function ClientViewExtractionModal({
               tipo_relacion: 'Familiar',
               descripcion: 'Familiar vinculado al mover documento'
             });
-          } catch (_) {}
+          } catch  {}
         }
         // Aplicar datos al perfil existente
         await applyExtractedDataToClient({
@@ -234,7 +234,7 @@ export default function ClientViewExtractionModal({
             tipo_relacion: 'Familiar',
             descripcion: 'Familiar creado a partir de documento analizado'
           });
-        } catch (_) {}
+        } catch  {}
       }
 
       // Aplicar todos los datos extraídos (pasaporte, refugio, fechas, etc.) a la nueva ficha

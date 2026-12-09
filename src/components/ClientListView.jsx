@@ -1,11 +1,24 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-import { User, Search, Filter, ArrowDownUp, Calendar, X, SlidersHorizontal, ChevronDown, ChevronUp } from 'lucide-react';
-import toast from 'react-hot-toast';
+import { Filter, Calendar, X, ChevronDown, ChevronUp } from 'lucide-react';
+
 import { formatDate } from '../utils/dateFormatter';
 import { useOrganization } from '../context/OrganizationContext';
 import { SkeletonCard } from './ui/SkeletonCard';
 import { useQuery } from '@tanstack/react-query';
+
+const FETCH_PAGE_SIZE = 1000;
+const PAGE_RENDER_BATCH = 150;
+
+// Identificadores que SIGUEN siendo columnas reales de `clientes` — se pueden
+// ordenar directo con `.order(sortField, ...)`. Cualquier otro sortField se
+// asume que vive en `clientes.campos_personalizados` (JSONB, incluye los 13
+// campos migratorios) y se ordena con el operador `->>` de Postgres.
+const FIXED_SORT_COLUMNS = new Set([
+  'nombre', 'cpf', 'telefono', 'email', 'estado_civil', 'sexo', 'nacionalidad',
+  'pais', 'lugar_nacimiento', 'estado_federal', 'ciudad', 'direccion',
+  'id_kommo', 'fecha_nacimiento', 'estado_cliente', 'creado_en', 'modificado_en',
+]);
 
 export default function ClientListView({ onNavigateToClient, searchQuery }) {
   const { loading: orgLoading } = useOrganization();
@@ -24,39 +37,21 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
   const [filterCiudadOrigen, setFilterCiudadOrigen] = useState('');
   const [filterEstadoCivil, setFilterEstadoCivil] = useState('all');
   const [filterSexo, setFilterSexo] = useState('all');
-
-  // Supabase corta cada request en 1000 filas — para traer TODOS los
-  // clientes (no solo los primeros N) hay que paginar en loop internamente
-  // en vez de mostrar un botón "cargar más".
-  const FETCH_PAGE_SIZE = 1000;
-
-  // Identificadores que SIGUEN siendo columnas reales de `clientes` — se pueden
-  // ordenar directo con `.order(sortField, ...)`. Cualquier otro sortField se
-  // asume que vive en `clientes.campos_personalizados` (JSONB, incluye los 13
-  // campos migratorios) y se ordena con el operador `->>` de Postgres.
-  const FIXED_SORT_COLUMNS = new Set([
-    'nombre', 'cpf', 'telefono', 'email', 'estado_civil', 'sexo', 'nacionalidad',
-    'pais', 'lugar_nacimiento', 'estado_federal', 'ciudad', 'direccion',
-    'id_kommo', 'fecha_nacimiento', 'estado_cliente', 'creado_en', 'modificado_en',
-  ]);
+  const [visibleCount, setVisibleCount] = useState(PAGE_RENDER_BATCH);
 
   const {
     data: allFetchedClientes = [],
     isLoading: loading,
+    isError,
+    error: queryError,
+    refetch,
   } = useQuery({
-    queryKey: ['clientesList', sortField, sortOrder, activeTab, filterNacionalidad, filterMissingDoc, filterEstadoCivil, filterSexo],
+    queryKey: ['clientesList', sortField, sortOrder, activeTab, filterNacionalidad, filterEstadoCivil, filterSexo],
+    staleTime: 30_000,
     queryFn: async () => {
-      // Los campos JSONB guardan fechas como texto ISO 'YYYY-MM-DD', así que el
-      // orden alfabético de texto coincide con el orden cronológico real — no
-      // hace falta castear a ::date. nullsFirst: false siempre, para que los
-      // clientes sin ese campo cargado queden al final (asc y desc por igual).
       const orderExpr = FIXED_SORT_COLUMNS.has(sortField) ? sortField : `campos_personalizados->>${sortField}`;
 
       const buildQuery = (withCount) => {
-        // `id` como desempate: cientos de clientes comparten el mismo creado_en
-        // exacto (migración masiva) y sin un desempate único Postgres no
-        // garantiza el mismo orden entre una página y la siguiente — algunos
-        // quedaban afuera del total traído.
         let query = supabase
           .from('clientes')
           .select('*', withCount ? { count: 'exact' } : undefined)
@@ -85,10 +80,6 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
 
       if (all.length === FETCH_PAGE_SIZE) {
         if (typeof count === 'number') {
-          // Con el total ya conocido, se piden todas las páginas restantes en
-          // paralelo en vez de una detrás de otra — con miles de clientes esto
-          // baja varios round trips en serie a básicamente uno solo de tiempo
-          // de espera real.
           const ranges = [];
           for (let from = FETCH_PAGE_SIZE; from < count; from += FETCH_PAGE_SIZE) {
             ranges.push([from, Math.min(from + FETCH_PAGE_SIZE - 1, count - 1)]);
@@ -99,8 +90,6 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
             all = all.concat(data || []);
           }
         } else {
-          // No se pudo confiar en el count (raro) — se sigue paginando en serie
-          // como antes, para no arriesgar perder filas silenciosamente.
           let from = FETCH_PAGE_SIZE;
           for (;;) {
             const { data, error } = await buildQuery(false).range(from, from + FETCH_PAGE_SIZE - 1);
@@ -112,18 +101,34 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
         }
       }
 
-      // Los campos personalizados dinámicos (config_campos_clientes) viven en
-      // clientes.campos_personalizados — se aplanan acá para que búsqueda,
-      // filtros y ordenamiento los traten igual que cualquier otra columna.
-      return all.map(c => (c.campos_personalizados ? { ...c, ...c.campos_personalizados } : c));
+      // Columnas reales van DESPUÉS del spread de campos_personalizados para que
+      // ninguna clave homónima del JSONB pise id, nombre, cpf, email, etc.
+      // Además pre-indexamos el texto normalizado una sola vez por carga.
+      return all.map(c => {
+        const merged = (c.campos_personalizados && typeof c.campos_personalizados === 'object')
+          ? { ...c.campos_personalizados, ...c }
+          : c;
+
+        const searchNorm = Object.values(merged)
+          .filter(v => v && typeof v === 'string')
+          .join(' ')
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+
+        return {
+          ...merged,
+          _searchNorm: searchNorm,
+          _searchStripped: searchNorm.replace(/[.\-()\s]/g, ''),
+        };
+      });
     },
     enabled: !orgLoading,
   });
 
   const totalCount = allFetchedClientes.length;
 
-  // Obtenemos nacionalidades únicas (podría mejorarse con una query específica)
-  const distinctNationalities = React.useMemo(() => {
+  const distinctNationalities = useMemo(() => {
     const set = new Set();
     allFetchedClientes.forEach(c => {
       if (c.nacionalidad) set.add(c.nacionalidad.trim().toUpperCase());
@@ -132,83 +137,72 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
   }, [allFetchedClientes]);
 
   const filteredClientes = useMemo(() => {
-    const res = allFetchedClientes.filter(c => {
-      if (searchQuery) {
-        const q = String(searchQuery).toLowerCase().trim();
-        const qNormalized = q.normalize("NFD").replace(/[\u0300-\u036f]/g, ""); // Remove accents
+    const qRaw = searchQuery ? String(searchQuery).toLowerCase().trim() : '';
+    const qNormalized = qRaw ? qRaw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : '';
+    const searchTerms = qNormalized
+      ? qNormalized.split(/\s+/).map(term => ({
+          term,
+          stripped: term.replace(/[.\-()\s]/g, ''),
+        }))
+      : null;
 
-        const allText = Object.values(c)
-          .filter(v => v && typeof v === 'string')
-          .join(' ')
-          .toLowerCase()
-          .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const dirQuery = filterDireccion.trim().toLowerCase();
+    const originQuery = filterCiudadOrigen.trim().toLowerCase();
 
-        const allTextStripped = allText.replace(/[.\-()\s]/g, '');
-
-        // Split search query into individual words/terms
-        const searchTerms = qNormalized.split(/\s+/);
-
-        // EVERY term must be found in the client's data (AND logic)
-        const matchesAll = searchTerms.every(term => {
-          const termStripped = term.replace(/[.\-()\s]/g, '');
-          return allText.includes(term) || (termStripped.length > 0 && allTextStripped.includes(termStripped));
-        });
-
-        if (!matchesAll) {
-          return false;
-        }
+    return allFetchedClientes.filter(c => {
+      if (searchTerms) {
+        const allText = c._searchNorm || '';
+        const allTextStripped = c._searchStripped || '';
+        const matchesAll = searchTerms.every(({ term, stripped }) => (
+          allText.includes(term) || (stripped.length > 0 && allTextStripped.includes(stripped))
+        ));
+        if (!matchesAll) return false;
       }
 
       if (dateFrom || dateTo) {
         const fieldVal = c[dateFilterType];
         if (!fieldVal) return false;
-        const d = new Date(fieldVal);
-        
-        if (dateFrom) {
-          const startD = new Date(dateFrom);
-          // Ajustar a medianoche local
-          startD.setHours(0,0,0,0);
-          // Compensar el offset para evitar desfasajes
-          startD.setMinutes(startD.getMinutes() + startD.getTimezoneOffset());
-          if (d < startD) return false;
-        }
-        if (dateTo) {
-           const endD = new Date(dateTo);
-           endD.setHours(23,59,59,999);
-           endD.setMinutes(endD.getMinutes() + endD.getTimezoneOffset());
-           if (d > endD) return false;
-        }
+        const isoDay = String(fieldVal).slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) return false;
+        if (dateFrom && isoDay < dateFrom) return false;
+        if (dateTo && isoDay > dateTo) return false;
       }
 
       if (filterMissingDoc !== 'all') {
         if (filterMissingDoc === 'no_cpf' && c.cpf) return false;
-        // rnm, numero_pasaporte, etc. no son columnas reales de `clientes` —
-        // viven en campos_personalizados (JSONB), ver clientView.constants.js.
         if (filterMissingDoc === 'no_pasaporte' && c.campos_personalizados?.numero_pasaporte) return false;
         if (filterMissingDoc === 'no_rnm' && (c.campos_personalizados?.rnm || c.campos_personalizados?.rne)) return false;
       }
 
-      if (filterDireccion.trim() !== '') {
-        const q = filterDireccion.toLowerCase();
-        const addr = [c.direccion, c.direccion_estado, c.direccion_ciudad, c.direccion_cep].filter(Boolean).join(' ').toLowerCase();
-        if (!addr.includes(q)) return false;
+      if (dirQuery !== '') {
+        const addr = [c.direccion, c.direccion_estado, c.estado_federal, c.direccion_ciudad, c.ciudad, c.direccion_cep]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!addr.includes(dirQuery)) return false;
       }
 
-      if (filterCiudadOrigen.trim() !== '') {
-        const q = filterCiudadOrigen.toLowerCase();
-        const origin = [c.ciudad_origen, c.estado_origen, c.lugar_nacimiento, c.origen].filter(Boolean).join(' ').toLowerCase();
-        if (!origin.includes(q)) return false;
+      if (originQuery !== '') {
+        const origin = [c.ciudad_origen, c.estado_origen, c.lugar_nacimiento, c.origen]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!origin.includes(originQuery)) return false;
       }
 
       return true;
     });
-    return res;
   }, [allFetchedClientes, searchQuery, dateFrom, dateTo, dateFilterType, filterMissingDoc, filterDireccion, filterCiudadOrigen]);
 
-  // El ordenamiento ya se hace en la consulta SQL (.order() arriba, tanto para
-  // columnas reales como para campos_personalizados->>campo), así que un
-  // re-sort en JS acá sería trabajo redundante: los datos ya llegan ordenados
-  // y el .filter() de filteredClientes no altera el orden relativo.
+  // Reiniciar el lote renderizado cuando cambian la búsqueda o los filtros
+  useEffect(() => {
+    setVisibleCount(PAGE_RENDER_BATCH);
+  }, [searchQuery, activeTab, dateFrom, dateTo, dateFilterType, filterNacionalidad, filterMissingDoc, filterDireccion, filterCiudadOrigen, filterEstadoCivil, filterSexo]);
+
+  const visibleClientes = useMemo(
+    () => filteredClientes.slice(0, visibleCount),
+    [filteredClientes, visibleCount]
+  );
 
   const handleSort = (field) => {
     if (sortField === field) {
@@ -218,8 +212,6 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
       setSortOrder(field.includes('fecha_vencimiento') ? 'asc' : 'desc');
     }
   };
-
-
 
   if (loading) {
     return (
@@ -284,7 +276,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
         ))}
 
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center' }}>
-          <button 
+          <button
             onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
             className={`btn ${showAdvancedFilters || dateFrom || dateTo || filterNacionalidad !== 'all' || filterMissingDoc !== 'all' || filterDireccion || filterCiudadOrigen ? 'btn-primary' : 'btn-secondary'}`}
             style={{ padding: '0.5rem 1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', borderRadius: 'var(--radius-md)', borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }}
@@ -295,12 +287,12 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
         </div>
 
         {showAdvancedFilters && (
-          <div className="animate-fade-in" style={{ 
-            position: 'absolute', 
-            top: 'calc(100% + 0.5rem)', 
-            right: 0, 
-            width: '350px', 
-            padding: '1.5rem', 
+          <div className="animate-fade-in" style={{
+            position: 'absolute',
+            top: 'calc(100% + 0.5rem)',
+            right: 0,
+            width: '350px',
+            padding: '1.5rem',
             zIndex: 50,
             background: 'var(--color-bg-elevated)',
             boxShadow: 'var(--shadow-lg)',
@@ -314,7 +306,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
               </button>
             </h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-              
+
               {/* Rango de Fechas */}
               <div style={{ gridColumn: '1 / -1', background: 'var(--color-bg-primary)', padding: '1rem', borderRadius: 'var(--radius-md)' }}>
                 <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: '0.75rem' }}>Filtrar por Fechas</label>
@@ -387,45 +379,45 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
               {/* Dirección / Estado / Ciudad */}
               <div>
                 <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: 500, color: 'var(--color-text-secondary)', marginBottom: '0.5rem' }}>Dirección (Ciudad/Estado)</label>
-                <input 
-                  type="text" 
-                  className="form-input" 
-                  placeholder="Ej. Santa Catarina" 
-                  value={filterDireccion} 
-                  onChange={e => setFilterDireccion(e.target.value)} 
-                  style={{ width: '100%', fontSize: '0.875rem' }} 
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Ej. Santa Catarina"
+                  value={filterDireccion}
+                  onChange={e => setFilterDireccion(e.target.value)}
+                  style={{ width: '100%', fontSize: '0.875rem' }}
                 />
               </div>
 
               {/* Ciudad de Origen */}
               <div>
                 <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: 500, color: 'var(--color-text-secondary)', marginBottom: '0.5rem' }}>Ciudad de Origen</label>
-                <input 
-                  type="text" 
-                  className="form-input" 
-                  placeholder="Ej. La Habana" 
-                  value={filterCiudadOrigen} 
-                  onChange={e => setFilterCiudadOrigen(e.target.value)} 
-                  style={{ width: '100%', fontSize: '0.875rem' }} 
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Ej. La Habana"
+                  value={filterCiudadOrigen}
+                  onChange={e => setFilterCiudadOrigen(e.target.value)}
+                  style={{ width: '100%', fontSize: '0.875rem' }}
                 />
               </div>
 
             </div>
-            
+
             {(filterNacionalidad !== 'all' || filterMissingDoc !== 'all' || filterDireccion || filterCiudadOrigen || filterEstadoCivil !== 'all' || filterSexo !== 'all' || dateFrom || dateTo) && (
               <div style={{ marginTop: '1.5rem', display: 'flex', justifyContent: 'flex-end', paddingTop: '1rem', borderTop: '1px solid var(--color-border)' }}>
-                <button 
-                  className="btn btn-ghost" 
-                  onClick={() => { 
-                    setFilterNacionalidad('all'); 
-                    setFilterMissingDoc('all'); 
+                <button
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setFilterNacionalidad('all');
+                    setFilterMissingDoc('all');
                     setFilterDireccion('');
                     setFilterCiudadOrigen('');
                     setFilterEstadoCivil('all');
                     setFilterSexo('all');
                     setDateFrom('');
                     setDateTo('');
-                  }}  
+                  }}
                   style={{ color: 'var(--color-danger)', fontSize: '0.875rem', padding: '0.5rem 1rem' }}
                 >
                   Limpiar Filtros
@@ -435,7 +427,6 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
           </div>
         )}
       </div>
-
 
       <div style={{ padding: '0', background: 'var(--color-bg-base)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.875rem' }}>
@@ -464,13 +455,13 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
             </tr>
           </thead>
           <tbody>
-            {filteredClientes.map(cliente => (
-              <tr 
-                key={cliente.id} 
+            {visibleClientes.map(cliente => (
+              <tr
+                key={cliente.id}
                 onClick={() => onNavigateToClient(cliente.id, cliente.nombre)}
                 style={{ borderBottom: '1px solid var(--color-border)', cursor: 'pointer', transition: 'background 0.15s', background: 'var(--color-bg-base)' }}
-                onMouseEnter={(e) => e.currentTarget.style.background = 'var(--color-bg-elevated)'}
-                onMouseLeave={(e) => e.currentTarget.style.background = 'var(--color-bg-base)'}
+                onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-bg-elevated)'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--color-bg-base)'; }}
               >
                 <td style={{ padding: '1rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -487,10 +478,10 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                   <div>{cliente.cpf || cliente.campos_personalizados?.numero_pasaporte || cliente.campos_personalizados?.rnm || '—'}</div>
                 </td>
                 <td style={{ padding: '1rem', color: 'var(--color-primary)', fontWeight: 500 }}>
-                  {cliente.campos_personalizados?.fecha_vencimiento_pasaporte ? formatDate(cliente.campos_personalizados.fecha_vencimiento_pasaporte) : (cliente.campos_personalizados?.fecha_vencimiento_refugio ? formatDate(cliente.campos_personalizados.fecha_vencimiento_refugio) : <span style={{color: 'var(--color-text-muted)', fontSize: '0.75rem', fontWeight: 400}}>Sin fecha</span>)}
+                  {cliente.campos_personalizados?.fecha_vencimiento_pasaporte ? formatDate(cliente.campos_personalizados.fecha_vencimiento_pasaporte) : (cliente.campos_personalizados?.fecha_vencimiento_refugio ? formatDate(cliente.campos_personalizados.fecha_vencimiento_refugio) : <span style={{ color: 'var(--color-text-muted)', fontSize: '0.75rem', fontWeight: 400 }}>Sin fecha</span>)}
                 </td>
                 <td style={{ padding: '1rem' }}>
-                  <span style={{ 
+                  <span style={{
                     padding: '0.125rem 0.375rem', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', border: '1px solid transparent',
                     background: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando-bg)' : 'var(--status-completada-bg)',
                     color: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando)' : 'var(--status-completada)',
@@ -503,12 +494,29 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
             ))}
           </tbody>
         </table>
-        
-        {filteredClientes.length === 0 && (
+
+        {isError ? (
+          <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--color-danger, #ef4444)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
+            <span>Error al cargar los clientes: {queryError?.message || 'verifica tu conexión.'}</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => refetch()}>
+              Reintentar
+            </button>
+          </div>
+        ) : filteredClientes.length === 0 ? (
           <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--color-text-muted)' }}>
             No se encontraron clientes.
           </div>
-        )}
+        ) : filteredClientes.length > visibleCount ? (
+          <div style={{ padding: '1rem', textAlign: 'center', borderTop: '1px solid var(--color-border)', background: 'var(--color-bg-elevated)' }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setVisibleCount(prev => prev + PAGE_RENDER_BATCH)}
+            >
+              Mostrar más clientes ({visibleCount} de {filteredClientes.length})
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

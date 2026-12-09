@@ -1,9 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import {
-  validateAndFormatCpf,
   validateAndFormatEmail,
-  validateAndFormatPhone,
   parseBrazilianAddress,
   extractEntitiesRegex
 } from '../src/utils/entityParser.js';

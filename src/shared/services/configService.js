@@ -26,7 +26,7 @@ export const setConfig = async (clave, valor, userId) => {
     // We register the action using a placeholder client ID (0) since this is a global action
     try {
         await registrarAccionHistorial(0, 'CONFIG_UPDATED', `Actualizó la configuración: ${clave}`);
-    } catch (_e) {
+    } catch  {
         console.warn('Could not register action history for config update');
     }
   }

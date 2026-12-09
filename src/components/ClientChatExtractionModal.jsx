@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Sparkles, X, Check, Users, UserPlus, AlertCircle, ArrowRight, ShieldCheck, Home } from 'lucide-react';
+import { Sparkles, X, Check, Users, AlertCircle, ShieldCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { formatDate } from '../utils/dateFormatter';
 
@@ -37,7 +37,7 @@ export default function ClientChatExtractionModal({
         if (typeof raw === 'string' && raw.startsWith('{')) {
           return formatAddressObj(JSON.parse(raw));
         }
-      } catch (_) {}
+      } catch  {}
       return String(raw);
     })();
 

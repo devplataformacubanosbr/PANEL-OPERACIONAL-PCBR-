@@ -24,8 +24,7 @@ import {
   validateAndFormatEmail,
   validateAndFormatPhone,
   validateAndFormatDate,
-  formatPersonName,
-  parseBrazilianAddress
+  formatPersonName
 } from '../utils/entityParser';
 
 const FIXED_COLUMN_IDS = new Set(FIXED_FIELDS_CATALOG.map(f => f.id));
@@ -229,7 +228,7 @@ export async function applyExtractedDataToClient({
       } else if (typeof value === 'string' && value.trim()) {
         try {
           if (value.startsWith('{')) dirObj = JSON.parse(value);
-        } catch (_) {}
+        } catch  {}
         if (!dirObj) {
           dirObj = { endereco: value.trim() };
         }
@@ -591,7 +590,7 @@ async function downloadDocBlob(doc) {
     try {
       const resp = await fetch(doc.url_archivo);
       if (resp.ok) return await resp.blob();
-    } catch (_) {}
+    } catch  {}
   }
 
   const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
@@ -721,7 +720,7 @@ export async function organizeClientDocuments({ clienteId, extraCustomFieldsForA
             try {
               const { autoExtractClientSignature } = await import('./autonomousAgentService');
               await autoExtractClientSignature(clienteId, fileOrBase64, personaNombre, () => {}, aiData.FIRMA_BBOX);
-            } catch (_) {}
+            } catch  {}
           }
         }
       }

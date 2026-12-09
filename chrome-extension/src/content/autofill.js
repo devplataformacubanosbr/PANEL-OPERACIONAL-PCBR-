@@ -193,7 +193,7 @@ export function predictValueForInput(input, data) {
     if (data.direccion && typeof data.direccion === 'string' && data.direccion.startsWith('{')) {
       dirObj = JSON.parse(data.direccion);
     }
-  } catch (e) {}
+  } catch  {}
 
   if (identifier.includes('cep') || identifier.includes('código postal')) {
     valueToInject = dirObj ? dirObj.cep : getCustom('cep');
@@ -245,8 +245,8 @@ export function injectValueToInput(input, valueToInject) {
     let finalValue = valueToInject;
     
     if (window.location.href.includes('agenda-web')) {
-      if (typeof finalValue === 'string' && finalValue.match(/^[\d.\-\/]+$/)) {
-        finalValue = finalValue.replace(/[.\-\/]/g, '');
+      if (typeof finalValue === 'string' && finalValue.match(/^[\d.\-/]+$/)) {
+        finalValue = finalValue.replace(/[.\-/]/g, '');
       }
     }
     

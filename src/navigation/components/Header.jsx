@@ -16,7 +16,6 @@ import {
   BookOpen,
   Shield,
   ChevronRight,
-  Command,
   Bot
 } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';

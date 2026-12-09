@@ -409,7 +409,7 @@ export async function extractClientDataFromChatText(chatInput, knownCustomFields
     const chatPrompt = `Eres un asistente de IA para una agencia de inmigración en Brasil. Extrae entidades del cliente titular, documentos (CPF, RNM, Pasaporte), dirección en Brasil y familiares mencionados en esta conversación:\n"""\n${formattedText}\n"""\nDevuelve un JSON con: { "NOMBRE_COMPLETO": null, "CPF": null, "TELEFONO": null, "EMAIL": null, "NACIONALIDAD": null, "FECHA_NACIMIENTO": null, "SEXO": null, "ESTADO_CIVIL": null, "NUMERO_DOCUMENTO": null, "RNM": null, "CARNET_IDENTIDAD": null, "NUMERO_REFUGIO": null, "DIRECCION": { "endereco": null, "numero": null, "complemento": null, "bairro": null, "cidade": null, "estado": null, "cep": null }, "FAMILIARES_MENCIONADOS": [] }`;
     try {
       raw = await callGroqDirect(MODEL_TEXT, [{ role: 'user', content: chatPrompt }], 0.1, { type: 'json_object' });
-    } catch (_) {}
+    } catch  {}
   }
 
   const regexEntities = extractEntitiesRegex(formattedText);

@@ -1,11 +1,14 @@
-import React, { createContext, useContext, useState, useEffect, useLayoutEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { useAuth } from '../features/auth/context/AuthContext';
 import { supabase } from '../shared/config/supabaseClient';
 
 const OrganizationContext = createContext(null);
 
+const isValidHexColor = (hex) => typeof hex === 'string' && /^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(hex.trim());
+
 const hexToRgb = (hex) => {
-  const clean = hex.replace('#', '');
+  if (!isValidHexColor(hex)) return { r: 37, g: 99, b: 235 };
+  const clean = hex.trim().replace('#', '');
   const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
   const num = parseInt(full, 16);
   return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
@@ -155,30 +158,37 @@ export const OrganizationProvider = ({ children }) => {
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
     supabase
       .from('configuracion_empresa')
       .select('*')
       .limit(1)
       .maybeSingle()
-      .then(({ data, error }) => {
-        if (error) {
-          console.error('Error fetching configuracion_empresa:', error);
-          setError(error);
-          // Se deja la copia cacheada (si había) en vez de limpiarla — un
-          // fetch fallido no debería tirar abajo la marca ya aplicada.
+      .then(({ data, error: fetchErr }) => {
+        if (cancelled) return;
+        if (fetchErr) {
+          console.error('Error fetching configuracion_empresa:', fetchErr);
+          setError(fetchErr);
         } else {
-          setOrganization(data);
-          writeCachedOrganization(data);
+          if (data) {
+            setOrganization(data);
+            writeCachedOrganization(data);
+          }
           setError(null);
         }
         setLoading(false);
       })
       .catch(err => {
+        if (cancelled) return;
         console.error('Catch error fetching configuracion_empresa:', err);
         setError(err);
         setLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [authLoading]);
 
   // useLayoutEffect (no useEffect) para aplicar las CSS custom properties
@@ -197,15 +207,15 @@ export const OrganizationProvider = ({ children }) => {
   }, [organization?.color_primario, organization?.color_fondo, organization?.color_texto]);
 
   // Actualiza el logo/color en memoria tras guardar en MarcaSettings, sin recargar la app.
-  const updateBranding = ({ logoUrl, colorPrimario, colorFondo, colorTexto }) => {
+  const updateBranding = useCallback(({ logoUrl, colorPrimario, colorFondo, colorTexto }) => {
     setOrganization(prev => {
       const next = prev ? { ...prev, logo_url: logoUrl, color_primario: colorPrimario, color_fondo: colorFondo, color_texto: colorTexto } : prev;
       writeCachedOrganization(next);
       return next;
     });
-  };
+  }, []);
 
-  const value = {
+  const value = useMemo(() => ({
     organization,
     loading: authLoading || loading,
     error,
@@ -215,7 +225,7 @@ export const OrganizationProvider = ({ children }) => {
     colorFondo: organization?.color_fondo || null,
     colorTexto: organization?.color_texto || null,
     updateBranding,
-  };
+  }), [organization, authLoading, loading, error, updateBranding]);
 
   return (
     <OrganizationContext.Provider value={value}>

@@ -18,7 +18,7 @@ export default function RequisitosDocumentosModal({ tramite, onClose, onSaved })
         if (!active) return;
         setRequisitos(data);
         setOriginalIds(new Set(data.map(r => r.id)));
-      } catch (_err) {
+      } catch  {
         toast.error('Error al cargar el checklist de documentos');
       } finally {
         if (active) setLoading(false);
@@ -81,7 +81,7 @@ export default function RequisitosDocumentosModal({ tramite, onClose, onSaved })
       toast.success('Checklist de documentos actualizado');
       onSaved();
       onClose();
-    } catch (_err) {
+    } catch  {
       toast.error('Error al guardar el checklist');
     } finally {
       setSaving(false);

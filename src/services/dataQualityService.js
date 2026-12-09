@@ -9,8 +9,6 @@ import { supabase } from '../supabaseClient';
 import {
   validateAndFormatCpf,
   validateAndFormatEmail,
-  validateAndFormatPhone,
-  validateAndFormatDate,
   parseBrazilianAddress,
   extractEntitiesRegex
 } from '../utils/entityParser';

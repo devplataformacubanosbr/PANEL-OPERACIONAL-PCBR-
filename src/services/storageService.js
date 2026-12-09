@@ -22,21 +22,39 @@ export function validateFile(file) {
  * @param {number} [expiresSec=60] - Tiempo de expiración en segundos.
  * @returns {Promise<string>}
  */
-export async function getSignedUrl(storagePath, _expiresSec = 3600) {
+export async function getSignedUrl(storagePath, _expiresSec = 3600, preferredBucket = BUCKET) {
   try {
     if (!storagePath) return null;
     if (storagePath.startsWith('http')) return storagePath;
 
-    // Codificar caracteres especiales en la ruta
-    const encodedPath = storagePath.split('/').map(segment => encodeURIComponent(segment)).join('/');
+    const bucketsToTry = preferredBucket === 'whatsapp_media'
+      ? ['whatsapp_media', BUCKET]
+      : [BUCKET, 'whatsapp_media'];
 
-    // URL válida por 1 hora
-    const { data, error } = await supabase.storage
-      .from(BUCKET)
-      .createSignedUrl(encodedPath, _expiresSec);
+    let lastError = null;
+    for (const bkt of bucketsToTry) {
+      const { data, error } = await supabase.storage
+        .from(bkt)
+        .createSignedUrl(storagePath, _expiresSec);
 
-    if (error) throw error;
-    return data.signedUrl;
+      if (!error && data?.signedUrl) {
+        return data.signedUrl;
+      }
+      lastError = error;
+
+      // Fallback para rutas con caracteres especiales si el path sin codificar falló
+      const encodedPath = storagePath.split('/').map(segment => encodeURIComponent(segment)).join('/');
+      if (encodedPath !== storagePath) {
+        const { data: encData, error: encErr } = await supabase.storage
+          .from(bkt)
+          .createSignedUrl(encodedPath, _expiresSec);
+        if (!encErr && encData?.signedUrl) {
+          return encData.signedUrl;
+        }
+      }
+    }
+
+    throw lastError || new Error('No se pudo generar URL firmada');
   } catch (err) {
     console.error('[storageService] getSignedUrl error:', err);
     throw err;

@@ -12,8 +12,6 @@ import {
   Sliders,
   Trash2,
   CheckCircle2,
-  Clock,
-  Sparkles,
   AlertTriangle,
   RotateCw,
   Loader2,

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Download, X, FileText, Image as ImageIcon, Loader2, Minus, Plus, RotateCw, Edit2, Sparkles, Crop, Printer } from 'lucide-react';
+import { Download, X, FileText, Image as ImageIcon, Loader2, Minus, Plus, RotateCw, Edit2, Sparkles, Crop, Printer, PenTool } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { supabase } from '../supabaseClient';
 import ImageCropperModal from './ImageCropperModal';
 import { useSignedUrl } from '../hooks/useSignedUrl';
@@ -33,6 +34,8 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
     const [newName, setNewName] = useState('');
     const [isSavingName, setIsSavingName] = useState(false);
     const [currentName, setCurrentName] = useState(doc?.nombre_archivo || 'Documento');
+    const [currentStoragePath, setCurrentStoragePath] = useState(doc?.url_archivo || null);
+    const [currentMimeType, setCurrentMimeType] = useState(doc?.tipo_contenido || '');
     const [currentUrl, setCurrentUrl] = useState(doc?.url_archivo);
     const [isCropping, setIsCropping] = useState(false);
     const [_isSavingCrop, setIsSavingCrop] = useState(false);
@@ -42,13 +45,23 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
     const modalRef = useRef(null);
     const renameInputRef = useRef(null);
 
-    const { signedUrl, loading: loadingUrl } = useSignedUrl(doc?.url_archivo, 60);
+    const isUuidDoc = typeof doc?.id === 'string' && doc.id.includes('-');
+    const { signedUrl, loading: loadingUrl } = useSignedUrl(
+        currentStoragePath,
+        3600,
+        isUuidDoc ? 'whatsapp_media' : 'documentos_operacionales'
+    );
 
     useEffect(() => {
         setCurrentName(doc?.nombre_archivo || 'Documento');
+        setCurrentStoragePath(doc?.url_archivo || null);
+        setCurrentMimeType(doc?.tipo_contenido || '');
+    }, [doc?.id, doc?.nombre_archivo, doc?.url_archivo, doc?.tipo_contenido]);
+
+    useEffect(() => {
         if (signedUrl) setCurrentUrl(signedUrl);
-        else if (!doc?.url_archivo) setCurrentUrl(null);
-    }, [doc?.nombre_archivo, doc?.url_archivo, signedUrl]);
+        else if (!currentStoragePath) setCurrentUrl(null);
+    }, [currentStoragePath, signedUrl]);
 
     // Focus input when editing starts
     useEffect(() => {
@@ -114,6 +127,7 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
 
     const handleCropComplete = async (file, customName) => {
         setIsSavingCrop(true);
+        const toastId = toast.loading(file.type === 'application/pdf' ? 'Guardando PDF firmado...' : 'Guardando documento editado...');
         try {
             // El archivo resultante puede ser un JPG (recorte/firma sobre imagen)
             // o un PDF (firma sobre un PDF) — la extensión y el tipo guardado
@@ -128,20 +142,29 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
 
             const { error: uploadError } = await supabase.storage
                 .from('documentos_operacionales')
-                .upload(storagePath, file, { upsert: false });
+                .upload(storagePath, file, { upsert: false, contentType: file.type });
 
             if (uploadError) throw uploadError;
 
             const isUuid = typeof doc.id === 'string' && doc.id.includes('-');
             const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
 
-            const nameToSave = customName || currentName;
+            const nameToSave = (customName || currentName || 'Documento').trim();
 
-            const { error: updateError } = await supabase.from(table).update({
+            let { error: updateError } = await supabase.from(table).update({
                 url_archivo: storagePath,
                 nombre_archivo: nameToSave,
                 tipo_contenido: file.type,
             }).eq('id', doc.id);
+
+            // Fallback por si una instancia antigua de documentos_pendientes no tiene tipo_contenido
+            if (updateError && isUuid) {
+                const retry = await supabase.from(table).update({
+                    url_archivo: storagePath,
+                    nombre_archivo: nameToSave,
+                }).eq('id', doc.id);
+                updateError = retry.error;
+            }
 
             if (updateError) throw updateError;
 
@@ -149,16 +172,22 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
                 .from('documentos_operacionales')
                 .createSignedUrl(storagePath, 3600);
 
+            setCurrentStoragePath(storagePath);
+            setCurrentMimeType(file.type);
             setCurrentUrl(signedData?.signedUrl || storagePath);
             setCurrentName(nameToSave);
             setNewName(nameToSave);
             setIsCropping(false);
-            
-            // Trigger global refresh so parent updates
+
+            toast.success(file.type === 'application/pdf' ? 'PDF firmado y guardado correctamente.' : 'Documento guardado correctamente.', { id: toastId });
+
+            // Notificar a ClientView y otros listeners para refrescar la ficha del cliente
             window.dispatchEvent(new CustomEvent('documentRenamed', { detail: { id: doc.id, newName: nameToSave } }));
+            window.dispatchEvent(new CustomEvent('documentProcessed', { detail: { documentId: doc.id, clientId } }));
+            window.dispatchEvent(new CustomEvent('refreshClientData', { detail: { clientId } }));
         } catch (err) {
-            console.error('Error cropping image:', err);
-            alert('Error al guardar la imagen recortada: ' + err.message);
+            console.error('Error saving edited document:', err);
+            toast.error('Error al guardar el documento: ' + (err.message || err.toString()), { id: toastId });
         } finally {
             setIsSavingCrop(false);
         }
@@ -307,10 +336,20 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
         setRotation(prev => (prev + 90) % 360);
     };
 
-    const isPdfFallback = doc?.url_archivo?.toLowerCase().endsWith('.pdf') || doc?.nombre_archivo?.toLowerCase().endsWith('.pdf');
-    const isImageFallback = doc?.url_archivo?.match(/\.(jpeg|jpg|gif|png|webp)$/i) || doc?.nombre_archivo?.match(/\.(jpeg|jpg|gif|png|webp)$/i) || (!doc?.url_archivo?.match(/\./) && !isPdfFallback);
-    const isImage = doc?.tipo_contenido?.startsWith('image/') || isImageFallback;
-    const isPdf = doc?.tipo_contenido === 'application/pdf' || isPdfFallback;
+    const cleanPathUrl = (currentStoragePath || doc?.url_archivo || '').split('?')[0].toLowerCase();
+    const cleanSignedUrl = (currentUrl || '').split('?')[0].toLowerCase();
+    const cleanDocName = (currentName || doc?.nombre_archivo || '').toLowerCase();
+    const effectiveMime = (currentMimeType || doc?.tipo_contenido || '').toLowerCase();
+
+    const isPdfFallback = cleanPathUrl.endsWith('.pdf') || cleanSignedUrl.endsWith('.pdf') || cleanDocName.endsWith('.pdf');
+    const isImageFallback = Boolean(
+        cleanPathUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ||
+        cleanSignedUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ||
+        cleanDocName.match(/\.(jpeg|jpg|gif|png|webp)$/i) ||
+        (!cleanPathUrl.includes('.') && !isPdfFallback && !effectiveMime)
+    );
+    const isPdf = effectiveMime === 'application/pdf' || isPdfFallback;
+    const isImage = !isPdf && (effectiveMime.startsWith('image/') || isImageFallback);
 
     const handleDownload = async () => {
         if (!doc?.url_archivo) return;
@@ -539,11 +578,11 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
                             <button
                                 className="btn btn-secondary btn-sm"
                                 onClick={(e) => { e.stopPropagation(); setIsCropping(true); }}
-                                title={isImage ? 'Editar (Recortar / Firmar)' : 'Firmar PDF'}
+                                title={isImage ? 'Editar (Recortar / Firmar)' : 'Editar / Firmar PDF'}
                                 style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.75rem', padding: '0.35rem 0.65rem' }}
                             >
-                                <Crop size={14} />
-                                <span>Editar</span>
+                                {isPdf ? <PenTool size={14} /> : <Crop size={14} />}
+                                <span>{isPdf ? 'Editar / Firmar' : 'Editar'}</span>
                             </button>
                         )}
                         <button
@@ -809,6 +848,8 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
             <ImageCropperModal
                 isOpen={isCropping}
                 imageUrl={currentUrl}
+                storagePath={currentStoragePath}
+                preferredBucket={isUuidDoc ? 'whatsapp_media' : 'documentos_operacionales'}
                 initialDocName={currentName}
                 clientId={doc?.id_cliente || doc?.cliente_id}
                 isPdf={isPdf}

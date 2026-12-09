@@ -48,7 +48,7 @@ serve(async (req) => {
     let body;
     try {
       body = JSON.parse(rawBody);
-    } catch (e) {
+    } catch  {
       console.error("Invalid JSON payload");
       return new Response('Invalid payload', { status: 400 });
     }

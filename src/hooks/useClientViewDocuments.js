@@ -183,7 +183,7 @@ export default function useClientViewDocuments({
                   try {
                     const { autoExtractClientSignature } = await import('../services/autonomousAgentService');
                     await autoExtractClientSignature(clientId, fileOrBase64, currentCliente?.nombre, () => {}, aiData.FIRMA_BBOX);
-                  } catch (_) {}
+                  } catch  {}
                 }
 
                 toast.success(

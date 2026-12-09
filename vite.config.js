@@ -11,7 +11,21 @@ export default defineConfig({
   },
   build: {
     sourcemap: false,
-    chunkSizeWarningLimit: 2000,
+    chunkSizeWarningLimit: 800,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('@supabase/')) return 'vendor-supabase'
+          if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts'
+          if (id.includes('@xyflow/')) return 'vendor-flow'
+          if (id.includes('pdf-lib')) return 'vendor-pdflib'
+          if (id.includes('docxtemplater') || id.includes('pizzip')) return 'vendor-docx'
+          if (id.includes('lucide-react')) return 'vendor-icons'
+          return undefined
+        },
+      },
+    },
   },
   resolve: {
     alias: {

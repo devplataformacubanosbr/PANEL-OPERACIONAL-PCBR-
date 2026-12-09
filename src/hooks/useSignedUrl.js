@@ -33,14 +33,29 @@ export function useSignedUrl(path, expiresIn = 300, bucket = 'documentos_operaci
       setError(null);
 
       try {
-        const { data, error: urlError } = await supabase.storage
-          .from(bucket)
-          .createSignedUrl(path, expiresIn);
+        const bucketsToTry = bucket === 'whatsapp_media'
+          ? ['whatsapp_media', 'documentos_operacionales']
+          : [bucket, bucket === 'documentos_operacionales' ? 'whatsapp_media' : 'documentos_operacionales'];
 
-        if (urlError) throw urlError;
+        let resolvedUrl = null;
+        let lastUrlError = null;
+
+        for (const bkt of [...new Set(bucketsToTry)]) {
+          const { data, error: urlError } = await supabase.storage
+            .from(bkt)
+            .createSignedUrl(path, expiresIn);
+
+          if (!urlError && data?.signedUrl) {
+            resolvedUrl = data.signedUrl;
+            break;
+          }
+          lastUrlError = urlError;
+        }
+
+        if (!resolvedUrl) throw lastUrlError || new Error('No se pudo obtener acceso al archivo');
         
         if (isMounted) {
-          setSignedUrl(data.signedUrl);
+          setSignedUrl(resolvedUrl);
         }
       } catch (err) {
         if (isMounted) {

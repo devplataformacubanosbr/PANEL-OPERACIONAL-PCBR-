@@ -19,7 +19,7 @@ function safeReadFile(filePath) {
     if (fs.existsSync(filePath)) {
       return fs.readFileSync(filePath, 'utf8');
     }
-  } catch (_err) {}
+  } catch  {}
   return '';
 }
 
@@ -38,7 +38,7 @@ function addSqlFilesFromDir(dirPath) {
         }
       });
     }
-  } catch (_e) {}
+  } catch  {}
 }
 
 addSqlFilesFromDir(saasMigrationsDir);

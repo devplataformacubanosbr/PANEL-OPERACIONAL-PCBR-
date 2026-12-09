@@ -1,5 +1,4 @@
 import Papa from 'papaparse';
-import * as XLSX from 'xlsx';
 
 const toHeadersAndRows = (rows2d) => {
   const [headerRow, ...dataRows] = rows2d;
@@ -37,14 +36,15 @@ export const parseCsvFile = (file) => new Promise((resolve, reject) => {
 
 export const parseExcelFile = (file) => new Promise((resolve, reject) => {
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     try {
+      const XLSX = await import('xlsx');
       const workbook = XLSX.read(e.target.result, { type: 'array' });
       const firstSheetName = workbook.SheetNames[0];
       const sheet = workbook.Sheets[firstSheetName];
       const rows2d = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: '' });
       resolve(toHeadersAndRows(rows2d));
-    } catch (_err) {
+    } catch {
       reject(new Error('No se pudo leer el archivo de Excel. Verificá que sea un .xlsx/.xls válido.'));
     }
   };
