@@ -3,8 +3,17 @@ import ReactCrop, { centerCrop, makeAspectCrop } from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
 import { X, Check, RefreshCw, Crop, PenTool, Upload, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { supabase } from '../supabaseClient';
-import { getDocuments, getSignedUrl, uploadDocument } from '../services/storageService';
+import { getSignedUrl, uploadDocument } from '../services/storageService';
+import {
+  buildPdfjsSourceOptions,
+  computeContainedRect,
+  downloadStorageBytes,
+  isPdfBuffer,
+  loadClientSignatures,
+  loadSafeImageAndPngBytes,
+  removeWhiteBackgroundFromDataUrl,
+  stampSignaturesOnPdfBytes,
+} from '../utils/pdfSignatureUtils';
 
 function centerAspectCrop(mediaWidth, mediaHeight, aspect) {
   return centerCrop(
@@ -20,94 +29,6 @@ function centerAspectCrop(mediaWidth, mediaHeight, aspect) {
     mediaWidth,
     mediaHeight,
   );
-}
-
-/**
- * Descarga una imagen (dataURL o HTTP URL) evitando el bloqueo de caché CORS de Chromium
- * cuando la misma URL se mostró antes en un <img> sin crossOrigin.
- */
-async function loadSafeImageAndPngBytes(src) {
-  let objectUrlToRevoke = null;
-  try {
-    let safeSrc = src;
-    if (!src.startsWith('data:') && !src.startsWith('blob:')) {
-      const resp = await fetch(src, { mode: 'cors', cache: 'no-cache' });
-      if (!resp.ok) {
-        throw new Error(`No se pudo descargar la imagen de la firma (HTTP ${resp.status})`);
-      }
-      const blob = await resp.blob();
-      objectUrlToRevoke = URL.createObjectURL(blob);
-      safeSrc = objectUrlToRevoke;
-    }
-
-    const img = await new Promise((resolve, reject) => {
-      const el = new Image();
-      if (!safeSrc.startsWith('data:') && !safeSrc.startsWith('blob:')) {
-        el.crossOrigin = 'anonymous';
-      }
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('No se pudo decodificar la imagen de la firma'));
-      el.src = safeSrc;
-    });
-
-    const canvas = document.createElement('canvas');
-    canvas.width = img.naturalWidth || img.width || 400;
-    canvas.height = img.naturalHeight || img.height || 160;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-    const pngDataUrl = canvas.toDataURL('image/png');
-    const pngBytes = Uint8Array.from(atob(pngDataUrl.split(',')[1]), c => c.charCodeAt(0));
-    return { img, pngBytes, pngDataUrl };
-  } finally {
-    if (objectUrlToRevoke) {
-      URL.revokeObjectURL(objectUrlToRevoke);
-    }
-  }
-}
-
-/**
- * Convierte el fondo blanco/papel claro de una firma subida en transparente.
- */
-async function removeWhiteBackgroundFromDataUrl(dataUrl) {
-  const img = await new Promise((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('No se pudo leer la imagen subida'));
-    el.src = dataUrl;
-  });
-
-  const canvas = document.createElement('canvas');
-  const maxDim = 900;
-  let w = img.naturalWidth || img.width;
-  let h = img.naturalHeight || img.height;
-  if (w > maxDim || h > maxDim) {
-    const ratio = Math.min(maxDim / w, maxDim / h);
-    w = Math.round(w * ratio);
-    h = Math.round(h * ratio);
-  }
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
-
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i];
-    const g = d[i + 1];
-    const b = d[i + 2];
-    const brightness = (r + g + b) / 3;
-    const maxDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
-    // Si es casi blanco / gris muy claro sin saturación, hacerlo transparente
-    if (brightness > 225 && maxDiff < 25) {
-      d[i + 3] = 0;
-    } else if (brightness > 195 && maxDiff < 22) {
-      d[i + 3] = Math.round(((225 - brightness) / 30) * d[i + 3]);
-    }
-  }
-  ctx.putImageData(imgData, 0, 0);
-  return canvas.toDataURL('image/png');
 }
 
 const DEFAULT_SIG_WIDTH = 0.28;
@@ -143,6 +64,7 @@ export default function ImageCropperModal({
 
   // Interacción sobre el contenedor exacto de la página/imagen
   const interactionRef = useRef(null); // { mode: 'place' | 'move' | 'resize', ... }
+  const dragRectRef = useRef(null);
   const pageOverlayRef = useRef(null);
   const firmaImgRef = useRef(null);
   const uploadSigInputRef = useRef(null);
@@ -154,6 +76,10 @@ export default function ImageCropperModal({
   const isDrawingStrokeRef = useRef(false);
   const hasDrawnStrokeRef = useRef(false);
 
+  // ── Imagen segura (evita cache CORS de Chromium cuando se vio antes sin crossOrigin)
+  const [safeImageSrc, setSafeImageSrc] = useState(null);
+  const safeImageBlobUrlRef = useRef(null);
+
   // ── PDF: soporte para múltiples páginas sin bucles de useEffect ────────────
   const [pdfPageDataUrl, setPdfPageDataUrl] = useState(null);
   const [pdfErrorMsg, setPdfErrorMsg] = useState(null);
@@ -162,6 +88,7 @@ export default function ImageCropperModal({
   const [totalPages, setTotalPages] = useState(1);
   const pdfPageImagesRef = useRef({});
   const pdfBytesRef = useRef(null);
+  const loadedPdfKeyRef = useRef(null);
 
   // Reiniciar estado únicamente cuando se abre el modal
   useEffect(() => {
@@ -171,6 +98,7 @@ export default function ImageCropperModal({
       setPlacedFirmas([]);
       setActivePlacedId(null);
       setSelectedSignature(null);
+      dragRectRef.current = null;
       setDragRect(null);
       setPdfPageDataUrl(null);
       setPdfErrorMsg(null);
@@ -179,8 +107,68 @@ export default function ImageCropperModal({
       setIsDrawPadOpen(false);
       pdfPageImagesRef.current = {};
       pdfBytesRef.current = null;
+      loadedPdfKeyRef.current = null;
     }
   }, [isOpen, initialDocName, isPdf]);
+
+  // Preparar imagen segura vía blob URL cuando es un documento de imagen
+  useEffect(() => {
+    if (!isOpen || isPdf) return;
+    let cancelled = false;
+
+    const revokePrev = () => {
+      if (safeImageBlobUrlRef.current) {
+        URL.revokeObjectURL(safeImageBlobUrlRef.current);
+        safeImageBlobUrlRef.current = null;
+      }
+    };
+
+    if (!imageUrl && !storagePath) {
+      revokePrev();
+      setSafeImageSrc(null);
+      return;
+    }
+
+    if (imageUrl && (imageUrl.startsWith('data:') || imageUrl.startsWith('blob:'))) {
+      revokePrev();
+      setSafeImageSrc(imageUrl);
+      return;
+    }
+
+    (async () => {
+      try {
+        let blob = null;
+        if (imageUrl && imageUrl.startsWith('http')) {
+          try {
+            const resp = await fetch(imageUrl, { mode: 'cors', cache: 'no-cache' });
+            if (resp.ok) blob = await resp.blob();
+          } catch {
+            // Fallback a Storage abajo
+          }
+        }
+        if (!blob && storagePath) {
+          const buf = await downloadStorageBytes(storagePath, preferredBucket);
+          if (buf) blob = new Blob([buf]);
+        }
+        if (cancelled) return;
+        if (blob) {
+          revokePrev();
+          const objUrl = URL.createObjectURL(blob);
+          safeImageBlobUrlRef.current = objUrl;
+          setSafeImageSrc(objUrl);
+        } else {
+          setSafeImageSrc(imageUrl || null);
+        }
+      } catch {
+        if (!cancelled) setSafeImageSrc(imageUrl || null);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      revokePrev();
+    };
+  }, [isOpen, isPdf, imageUrl, storagePath, preferredBucket]);
 
   // Renderizar una página específica del PDF usando caché en useRef (identidad estable)
   const loadPdfPage = useCallback(async (pageIdx, explicitBuffer = null) => {
@@ -197,9 +185,9 @@ export default function ImageCropperModal({
     setPdfErrorMsg(null);
     try {
       const { pdfjsLib } = await import('../utils/pdfjs');
-      const loadingTask = pdfjsLib.getDocument({
-        data: new Uint8Array(buffer.slice(0)),
-      });
+      const loadingTask = pdfjsLib.getDocument(
+        buildPdfjsSourceOptions(pdfjsLib, { data: new Uint8Array(buffer.slice(0)) })
+      );
       const pdf = await loadingTask.promise;
       setTotalPages(pdf.numPages);
 
@@ -229,15 +217,13 @@ export default function ImageCropperModal({
   const fetchPdfBytes = useCallback(async () => {
     let arrayBuffer = null;
 
-    // 1. Intentar desde imageUrl si está presente
-    if (imageUrl) {
+    // 1. Intentar desde imageUrl si es una URL HTTP/blob válida
+    if (imageUrl && (imageUrl.startsWith('http') || imageUrl.startsWith('blob:'))) {
       try {
-        const res = await fetch(imageUrl);
+        const res = await fetch(imageUrl, { cache: 'no-cache' });
         if (res.ok) {
           const buf = await res.arrayBuffer();
-          const header = new Uint8Array(buf.slice(0, 5));
-          const magic = String.fromCharCode(...header);
-          if (magic.startsWith('%PDF')) {
+          if (isPdfBuffer(buf)) {
             arrayBuffer = buf;
           }
         }
@@ -246,26 +232,21 @@ export default function ImageCropperModal({
       }
     }
 
-    // 2. Fallback: regenerar URL firmada o descargar directo desde Supabase Storage
+    // 2. Fallback: descargar directo desde Supabase Storage o regenerar URL firmada
     if (!arrayBuffer && storagePath && !storagePath.startsWith('http')) {
-      const bucketsToTry = preferredBucket === 'whatsapp_media'
-        ? ['whatsapp_media', 'documentos_operacionales']
-        : ['documentos_operacionales', 'whatsapp_media'];
-
-      for (const bkt of bucketsToTry) {
-        const { data: blobData, error: dlErr } = await supabase.storage.from(bkt).download(storagePath);
-        if (!dlErr && blobData) {
-          arrayBuffer = await blobData.arrayBuffer();
-          break;
-        }
+      const directBuf = await downloadStorageBytes(storagePath, preferredBucket);
+      if (directBuf && isPdfBuffer(directBuf)) {
+        arrayBuffer = directBuf;
       }
 
       if (!arrayBuffer) {
         const freshUrl = await getSignedUrl(storagePath, 3600, preferredBucket);
         if (freshUrl) {
-          const res = await fetch(freshUrl);
+          const res = await fetch(freshUrl, { cache: 'no-cache' });
           if (!res.ok) throw new Error(`HTTP ${res.status} al descargar PDF`);
-          arrayBuffer = await res.arrayBuffer();
+          const buf = await res.arrayBuffer();
+          if (!isPdfBuffer(buf)) throw new Error('El archivo descargado no es un PDF válido.');
+          arrayBuffer = buf;
         }
       }
     }
@@ -279,6 +260,9 @@ export default function ImageCropperModal({
 
   useEffect(() => {
     if (!isOpen || !isPdf || (!imageUrl && !storagePath)) return;
+    const sourceKey = storagePath || imageUrl;
+    if (loadedPdfKeyRef.current === sourceKey && pdfBytesRef.current) return;
+
     let cancelled = false;
 
     (async () => {
@@ -288,6 +272,7 @@ export default function ImageCropperModal({
         const arrayBuffer = await fetchPdfBytes();
         if (cancelled) return;
         pdfBytesRef.current = arrayBuffer;
+        loadedPdfKeyRef.current = sourceKey;
         await loadPdfPage(0, arrayBuffer);
       } catch (err) {
         console.error('Error cargando PDF:', err);
@@ -315,83 +300,14 @@ export default function ImageCropperModal({
     if (!isOpen) return;
     let cancelled = false;
 
-    const loadAllSignatures = async () => {
+    const loadAll = async () => {
       if (!clientId) {
         setSignatures([]);
         return;
       }
       setLoadingSignatures(true);
       try {
-        const collected = [];
-        const seenPaths = new Set();
-
-        const addFirmaDoc = async (docItem, labelPrefix = '') => {
-          if (!docItem?.url_archivo || seenPaths.has(docItem.url_archivo)) return;
-          seenPaths.add(docItem.url_archivo);
-          try {
-            const signedUrl = await getSignedUrl(docItem.url_archivo);
-            if (signedUrl) {
-              collected.push({
-                ...docItem,
-                label: labelPrefix || docItem.nombre_archivo || 'Firma',
-                raw_path: docItem.url_archivo,
-                url_archivo: signedUrl,
-              });
-            }
-          } catch (err) {
-            console.warn('Error resolviendo URL de firma:', docItem.nombre_archivo, err);
-          }
-        };
-
-        // 1. Documentos FIRMA_DIGITAL del cliente titular
-        const docs = await getDocuments(clientId);
-        const titularFirmas = docs.filter(d => d.tipo_documento === 'FIRMA_DIGITAL');
-        for (const f of titularFirmas) {
-          await addFirmaDoc(f, 'Titular');
-        }
-
-        // 2. Fallback: firma_digital_url en campos_personalizados del cliente
-        const { data: clientRow } = await supabase
-          .from('clientes')
-          .select('id, nombre, campos_personalizados')
-          .eq('id', clientId)
-          .maybeSingle();
-
-        const cpFirmaPath = clientRow?.campos_personalizados?.firma_digital_url;
-        if (cpFirmaPath && !seenPaths.has(cpFirmaPath)) {
-          await addFirmaDoc(
-            { id: `cp_${clientId}`, url_archivo: cpFirmaPath, nombre_archivo: `Firma - ${clientRow?.nombre || 'Titular'}` },
-            clientRow?.nombre || 'Titular'
-          );
-        }
-
-        // 3. Firmas de familiares relacionados (útil cuando padres firman por menores)
-        const { data: rels } = await supabase
-          .from('relaciones_clientes')
-          .select('cliente_id_1, cliente_id_2, tipo_relacion')
-          .or(`cliente_id_1.eq.${clientId},cliente_id_2.eq.${clientId}`);
-
-        if (rels && rels.length > 0) {
-          const relatedIds = [...new Set(
-            rels.map(r => (String(r.cliente_id_1) === String(clientId) ? r.cliente_id_2 : r.cliente_id_1)).filter(Boolean)
-          )].slice(0, 6);
-
-          for (const relId of relatedIds) {
-            try {
-              const [relDocs, { data: relClient }] = await Promise.all([
-                getDocuments(relId),
-                supabase.from('clientes').select('id, nombre').eq('id', relId).maybeSingle(),
-              ]);
-              const relFirmas = relDocs.filter(d => d.tipo_documento === 'FIRMA_DIGITAL');
-              for (const rf of relFirmas) {
-                await addFirmaDoc(rf, relClient?.nombre ? `Familiar: ${relClient.nombre}` : 'Familiar');
-              }
-            } catch {
-              // Ignorar fallos de familiares individuales
-            }
-          }
-        }
-
+        const collected = await loadClientSignatures(clientId);
         if (!cancelled) {
           setSignatures(collected);
           if (collected.length > 0) {
@@ -405,7 +321,7 @@ export default function ImageCropperModal({
       }
     };
 
-    loadAllSignatures();
+    loadAll();
     return () => {
       cancelled = true;
     };
@@ -429,6 +345,7 @@ export default function ImageCropperModal({
       const cleanPngDataUrl = await removeWhiteBackgroundFromDataUrl(rawDataUrl);
 
       let finalUrl = cleanPngDataUrl;
+      let rawPath = null;
       if (saveNewSigToClient && clientId) {
         try {
           const res = await fetch(cleanPngDataUrl);
@@ -436,6 +353,7 @@ export default function ImageCropperModal({
           const sigFile = new File([blob], `firma_${Date.now()}.png`, { type: 'image/png' });
           const upRes = await uploadDocument(sigFile, clientId, `Firma Digital - ${file.name}`, 'FIRMA_DIGITAL');
           if (!upRes.error && upRes.data?.url_archivo) {
+            rawPath = upRes.data.url_archivo;
             const signed = await getSignedUrl(upRes.data.url_archivo);
             if (signed) finalUrl = signed;
           }
@@ -448,6 +366,8 @@ export default function ImageCropperModal({
         id: `local_${Date.now()}`,
         label: 'Firma subida',
         nombre_archivo: file.name,
+        raw_path: rawPath,
+        preferredBucket: 'documentos_operacionales',
         url_archivo: cleanPngDataUrl,
         persisted_url: finalUrl,
       };
@@ -621,8 +541,10 @@ export default function ImageCropperModal({
     }
     e.preventDefault();
     const { x, y } = relativeFirmaPoint(e);
+    const initialRect = { startX: x, startY: y, x, y, width: 0, height: 0 };
     interactionRef.current = { mode: 'place', startX: x, startY: y };
-    setDragRect({ startX: x, startY: y, x, y, width: 0, height: 0 });
+    dragRectRef.current = initialRect;
+    setDragRect(initialRect);
   };
 
   const startMovePlacedFirma = (e, firma) => {
@@ -669,16 +591,18 @@ export default function ImageCropperModal({
     const { x, y } = relativeFirmaPoint(e);
 
     if (current.mode === 'place') {
-      setDragRect(prev => {
-        if (!prev) return prev;
-        return {
+      const prev = dragRectRef.current;
+      if (prev) {
+        const nextRect = {
           ...prev,
           x: Math.min(prev.startX, x),
           y: Math.min(prev.startY, y),
           width: Math.abs(x - prev.startX),
           height: Math.abs(y - prev.startY),
         };
-      });
+        dragRectRef.current = nextRect;
+        setDragRect(nextRect);
+      }
     } else if (current.mode === 'move') {
       setPlacedFirmas(prev => prev.map(f => {
         if (f.id !== current.id) return f;
@@ -698,12 +622,14 @@ export default function ImageCropperModal({
 
   const finishOverlayInteraction = () => {
     const current = interactionRef.current;
+    const liveDrag = dragRectRef.current;
     interactionRef.current = null;
+    dragRectRef.current = null;
 
     if (!current) return;
 
-    if (current.mode === 'place' && dragRect && selectedSignature) {
-      let { x, y, width, height, startX, startY } = dragRect;
+    if (current.mode === 'place' && liveDrag && selectedSignature) {
+      let { x, y, width, height, startX, startY } = liveDrag;
       if (width < MIN_DRAG && height < MIN_DRAG) {
         width = DEFAULT_SIG_WIDTH;
         height = DEFAULT_SIG_HEIGHT;
@@ -717,6 +643,8 @@ export default function ImageCropperModal({
         {
           id: newId,
           url: selectedSignature.url_archivo,
+          raw_path: selectedSignature.raw_path || null,
+          preferredBucket: selectedSignature.preferredBucket || 'documentos_operacionales',
           x,
           y,
           width,
@@ -740,158 +668,7 @@ export default function ImageCropperModal({
 
     setIsProcessing(true);
     try {
-      const { PDFDocument } = await import('pdf-lib');
-
-      // Pre-cargar y normalizar a PNG todas las imágenes de firmas usadas (sin fallo CORS de caché)
-      const uniqueUrls = [...new Set(placedFirmas.map(f => f.url))];
-      const loadedMap = new Map();
-      for (const u of uniqueUrls) {
-        loadedMap.set(u, await loadSafeImageAndPngBytes(u));
-      }
-
-      let outBytes = null;
-
-      // Vía 1 (preferida): estampar PNG vectorial transparente directo sobre el PDF original
-      try {
-        const pdfDoc = await PDFDocument.load(pdfBytesRef.current.slice(0), {
-          ignoreEncryption: true,
-        });
-        const pages = pdfDoc.getPages();
-
-        // Si alguna página firmada tiene rotación distinta de 0, usar vía 2 (rasterizado visual exacto)
-        const hasRotatedTarget = placedFirmas.some(f => {
-          const p = pages[f.page || 0];
-          const angle = p ? (p.getRotation()?.angle || 0) % 360 : 0;
-          return angle !== 0;
-        });
-
-        if (!hasRotatedTarget) {
-          const embeddedCache = new Map();
-          for (const [u, info] of loadedMap.entries()) {
-            embeddedCache.set(u, await pdfDoc.embedPng(info.pngBytes));
-          }
-
-          for (const firma of placedFirmas) {
-            const targetPage = pages[firma.page || 0];
-            if (!targetPage) continue;
-            const box = targetPage.getCropBox?.() || targetPage.getMediaBox?.() || {
-              x: 0,
-              y: 0,
-              width: targetPage.getSize().width,
-              height: targetPage.getSize().height,
-            };
-            const boxX = box.x || 0;
-            const boxY = box.y || 0;
-            const boxW = box.width;
-            const boxH = box.height;
-
-            const drawW = firma.width * boxW;
-            const drawH = firma.height * boxH;
-            const drawX = boxX + firma.x * boxW;
-            const drawY = boxY + boxH - firma.y * boxH - drawH;
-
-            const embeddedPng = embeddedCache.get(firma.url);
-            // Mantener proporción original de la firma centrada dentro del rectángulo elegido
-            const imgAspect = embeddedPng.width / (embeddedPng.height || 1);
-            const boxAspect = drawW / (drawH || 1);
-            let finalW = drawW;
-            let finalH = drawH;
-            let finalX = drawX;
-            let finalY = drawY;
-            if (imgAspect > boxAspect) {
-              finalH = drawW / imgAspect;
-              finalY = drawY + (drawH - finalH) / 2;
-            } else {
-              finalW = drawH * imgAspect;
-              finalX = drawX + (drawW - finalW) / 2;
-            }
-
-            targetPage.drawImage(embeddedPng, {
-              x: finalX,
-              y: finalY,
-              width: finalW,
-              height: finalH,
-            });
-          }
-
-          outBytes = await pdfDoc.save();
-        }
-      } catch (directErr) {
-        console.warn('[ImageCropperModal] Estampado directo en PDF protegido no disponible, usando rasterizado seguro:', directErr);
-      }
-
-      // Vía 2 (fallback universal para PDFs con encriptación estricta, XFA o páginas rotadas)
-      if (!outBytes) {
-        const { pdfjsLib } = await import('../utils/pdfjs');
-        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(pdfBytesRef.current.slice(0)) });
-        const srcPdf = await loadingTask.promise;
-        const outDoc = await PDFDocument.create();
-
-        let originalDocForCopy = null;
-        try {
-          originalDocForCopy = await PDFDocument.load(pdfBytesRef.current.slice(0), { ignoreEncryption: true });
-        } catch {
-          originalDocForCopy = null;
-        }
-
-        for (let i = 1; i <= srcPdf.numPages; i++) {
-          const pageIdx = i - 1;
-          const firmasForPage = placedFirmas.filter(f => (f.page || 0) === pageIdx);
-
-          if (firmasForPage.length === 0 && originalDocForCopy) {
-            try {
-              const [copiedPage] = await outDoc.copyPages(originalDocForCopy, [pageIdx]);
-              outDoc.addPage(copiedPage);
-              continue;
-            } catch {
-              // Si falla copiar página encriptada, la rasterizamos debajo
-            }
-          }
-
-          const page = await srcPdf.getPage(i);
-          const viewport = page.getViewport({ scale: 2.2 });
-          const canvas = document.createElement('canvas');
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-
-          for (const firma of firmasForPage) {
-            const { img: sigImg } = loadedMap.get(firma.url);
-            const boxX = firma.x * canvas.width;
-            const boxY = firma.y * canvas.height;
-            const boxW = firma.width * canvas.width;
-            const boxH = firma.height * canvas.height;
-
-            const imgAspect = (sigImg.naturalWidth || sigImg.width) / ((sigImg.naturalHeight || sigImg.height) || 1);
-            const boxAspect = boxW / (boxH || 1);
-            let finalW = boxW;
-            let finalH = boxH;
-            let finalX = boxX;
-            let finalY = boxY;
-            if (imgAspect > boxAspect) {
-              finalH = boxW / imgAspect;
-              finalY = boxY + (boxH - finalH) / 2;
-            } else {
-              finalW = boxH * imgAspect;
-              finalX = boxX + (boxW - finalW) / 2;
-            }
-            ctx.drawImage(sigImg, finalX, finalY, finalW, finalH);
-          }
-
-          const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.93);
-          const jpegBytes = Uint8Array.from(atob(jpegDataUrl.split(',')[1]), c => c.charCodeAt(0));
-          const embeddedImage = await outDoc.embedJpg(jpegBytes);
-          const pageSize = page.getViewport({ scale: 1 });
-          const outPage = outDoc.addPage([pageSize.width, pageSize.height]);
-          outPage.drawImage(embeddedImage, { x: 0, y: 0, width: pageSize.width, height: pageSize.height });
-        }
-
-        outBytes = await outDoc.save();
-      }
-
+      const outBytes = await stampSignaturesOnPdfBytes(pdfBytesRef.current, placedFirmas);
       const blob = new Blob([outBytes], { type: 'application/pdf' });
       const file = new File([blob], 'firmado_documento.pdf', { type: 'application/pdf' });
       await onCropComplete(file, customName);
@@ -913,8 +690,11 @@ export default function ImageCropperModal({
 
     setIsProcessing(true);
     try {
-      const baseSrc = imageUrl;
-      const { img: baseImg } = await loadSafeImageAndPngBytes(baseSrc);
+      const baseSrc = safeImageSrc || imageUrl;
+      const { img: baseImg } = await loadSafeImageAndPngBytes(baseSrc, {
+        rawPath: storagePath,
+        preferredBucket,
+      });
       const canvas = document.createElement('canvas');
       canvas.width = baseImg.naturalWidth || baseImg.width;
       canvas.height = baseImg.naturalHeight || baseImg.height;
@@ -922,26 +702,19 @@ export default function ImageCropperModal({
       ctx.drawImage(baseImg, 0, 0, canvas.width, canvas.height);
 
       for (const firma of placedFirmas) {
-        const { img: sigImg } = await loadSafeImageAndPngBytes(firma.url);
-        const boxX = firma.x * canvas.width;
-        const boxY = firma.y * canvas.height;
-        const boxW = firma.width * canvas.width;
-        const boxH = firma.height * canvas.height;
-
-        const imgAspect = (sigImg.naturalWidth || sigImg.width) / ((sigImg.naturalHeight || sigImg.height) || 1);
-        const boxAspect = boxW / (boxH || 1);
-        let finalW = boxW;
-        let finalH = boxH;
-        let finalX = boxX;
-        let finalY = boxY;
-        if (imgAspect > boxAspect) {
-          finalH = boxW / imgAspect;
-          finalY = boxY + (boxH - finalH) / 2;
-        } else {
-          finalW = boxH * imgAspect;
-          finalX = boxX + (boxW - finalW) / 2;
-        }
-        ctx.drawImage(sigImg, finalX, finalY, finalW, finalH);
+        const { img: sigImg } = await loadSafeImageAndPngBytes(firma.url, {
+          rawPath: firma.raw_path,
+          preferredBucket: firma.preferredBucket || 'documentos_operacionales',
+        });
+        const rect = computeContainedRect(
+          sigImg.naturalWidth || sigImg.width,
+          sigImg.naturalHeight || sigImg.height,
+          firma.x * canvas.width,
+          firma.y * canvas.height,
+          firma.width * canvas.width,
+          firma.height * canvas.height
+        );
+        ctx.drawImage(sigImg, rect.x, rect.y, rect.width, rect.height);
       }
 
       const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.95));
@@ -1032,7 +805,7 @@ export default function ImageCropperModal({
             >
               <img
                 ref={imgRef}
-                src={imageUrl}
+                src={safeImageSrc || imageUrl}
                 onLoad={onImageLoad}
                 style={{ maxHeight: '58vh', maxWidth: '100%', objectFit: 'contain' }}
                 crossOrigin="anonymous"
@@ -1268,7 +1041,7 @@ export default function ImageCropperModal({
                 >
                   <img
                     ref={firmaImgRef}
-                    src={isPdf ? pdfPageDataUrl : imageUrl}
+                    src={isPdf ? pdfPageDataUrl : (safeImageSrc || imageUrl)}
                     alt="Documento"
                     crossOrigin="anonymous"
                     draggable={false}

@@ -11,6 +11,12 @@
 import { supabase } from '../supabaseClient';
 import { PDFDocument, rgb, StandardFonts, PDFName } from 'pdf-lib';
 import { resizeImageToBase64 } from '../utils/canvasUtils';
+import {
+  buildPdfjsSourceOptions,
+  isPdfBuffer,
+  stampSignaturesOnPdfBytes,
+  wrapImageBytesAsPdf,
+} from '../utils/pdfSignatureUtils';
 
 const BUCKET = 'documentos_operacionales';
 const TABLE = 'plantillas_documentos';
@@ -458,7 +464,10 @@ REGLAS:
 // ──────────────────────────────────────────────
 export async function getFilledPdfBlob(templateUrl, mappings, clientData, overrides = {}, signatures = []) {
   try {
-    const templateBytes = await fetchTemplateBytes(templateUrl);
+    let templateBytes = await fetchTemplateBytes(templateUrl);
+    if (!isPdfBuffer(templateBytes)) {
+      templateBytes = await wrapImageBytesAsPdf(templateBytes);
+    }
     const pdfDoc = await PDFDocument.load(templateBytes, { ignoreEncryption: true });
     
     // Explicitly embed a standard font to avoid silent crashes with special chars
@@ -577,50 +586,13 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
       console.warn("Error setting fields to read-only:", e);
     }
 
-    // ── Insertar Firmas ──
+    let pdfBytes = await pdfDoc.save();
+
+    // ── Insertar Firmas (vía helper unificado con soporte CropBox, rotación, CORS y fallback raster) ──
     if (signatures && signatures.length > 0) {
-      for (const sig of signatures) {
-        if (!sig.url) continue;
-        try {
-          const isBase64 = sig.url.startsWith('data:');
-          let imgBytes;
-          if (isBase64) {
-             const base64Data = sig.url.split(',')[1];
-             imgBytes = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-          } else {
-             imgBytes = await fetch(sig.url).then(r => r.arrayBuffer());
-          }
-          
-          const byteArr = imgBytes instanceof Uint8Array ? imgBytes : new Uint8Array(imgBytes);
-          const isPngMagic = byteArr.length > 4 && byteArr[0] === 0x89 && byteArr[1] === 0x50 && byteArr[2] === 0x4E && byteArr[3] === 0x47;
-          let embeddedImage;
-          if (isPngMagic || sig.url.startsWith('data:image/png')) {
-             embeddedImage = await pdfDoc.embedPng(byteArr);
-          } else {
-             embeddedImage = await pdfDoc.embedJpg(byteArr);
-          }
-          
-          const targetPage = pages[sig.page || 0];
-          const targetWidth = targetPage.getSize().width;
-          const targetHeight = targetPage.getSize().height;
-
-          const posX = sig.x * targetWidth;
-          const posY = targetHeight - (sig.y * targetHeight) - (sig.height * targetHeight);
-          
-          targetPage.drawImage(embeddedImage, {
-             x: posX,
-             y: posY,
-             width: sig.width * targetWidth,
-             height: sig.height * targetHeight
-          });
-
-        } catch (e) {
-          console.error("[templateService] Error embedding signature:", e);
-        }
-      }
+      pdfBytes = await stampSignaturesOnPdfBytes(pdfBytes, signatures);
     }
 
-    const pdfBytes = await pdfDoc.save();
     return new Blob([pdfBytes], { type: 'application/pdf' });
   } catch (err) {
     console.error('[templateService] getFilledPdfBlob error:', err);
@@ -879,12 +851,9 @@ export function getClientFieldValue(clientData, fieldId) {
 export async function renderPdfPageAsImage(url, pageNum = 1, scale = 2) {
   const { pdfjsLib } = await import('../utils/pdfjs');
 
-  const loadingTask = pdfjsLib.getDocument({ 
-    url, 
-    cMapUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/cmaps/`,
-    cMapPacked: true,
-    standardFontDataUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/standard_fonts/`,
-  });
+  const loadingTask = pdfjsLib.getDocument(
+    buildPdfjsSourceOptions(pdfjsLib, { url })
+  );
   const pdf = await loadingTask.promise;
   const page = await pdf.getPage(pageNum);
   const viewport = page.getViewport({ scale });
@@ -893,8 +862,10 @@ export async function renderPdfPageAsImage(url, pageNum = 1, scale = 2) {
   canvas.width = viewport.width;
   canvas.height = viewport.height;
   const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  await page.render({ canvasContext: ctx, viewport }).promise;
+  await page.render({ canvasContext: ctx, canvas, viewport }).promise;
   return canvas.toDataURL('image/png');
 }
 
@@ -970,7 +941,9 @@ export async function applyScannedLook(pdfBytes) {
   const { pdfjsLib } = await import('../utils/pdfjs');
 
   const data = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
-  const loadingTask = pdfjsLib.getDocument({ data });
+  const loadingTask = pdfjsLib.getDocument(
+    buildPdfjsSourceOptions(pdfjsLib, { data })
+  );
   const srcPdf = await loadingTask.promise;
 
   const outDoc = await PDFDocument.create();
@@ -986,7 +959,7 @@ export async function applyScannedLook(pdfBytes) {
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport: renderViewport }).promise;
+    await page.render({ canvasContext: ctx, canvas, viewport: renderViewport }).promise;
 
     const scannedCanvas = applyScanTextureToCanvas(canvas);
     const jpegDataUrl = scannedCanvas.toDataURL('image/jpeg', 0.82);

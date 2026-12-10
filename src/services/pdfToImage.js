@@ -57,9 +57,12 @@ export async function convertPdfPageToImageBase64(fileOrBuffer, pageNumber = 1, 
     const context = canvas.getContext('2d');
     canvas.height = viewport.height;
     canvas.width = viewport.width;
-    
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+
     const renderContext = {
       canvasContext: context,
+      canvas,
       viewport: viewport
     };
     await page.render(renderContext).promise;

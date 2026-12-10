@@ -33,10 +33,14 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
     const [isEditingName, setIsEditingName] = useState(false);
     const [newName, setNewName] = useState('');
     const [isSavingName, setIsSavingName] = useState(false);
+    const isUuidDoc = typeof doc?.id === 'string' && doc.id.includes('-');
     const [currentName, setCurrentName] = useState(doc?.nombre_archivo || 'Documento');
     const [currentStoragePath, setCurrentStoragePath] = useState(doc?.url_archivo || null);
+    const [currentBucket, setCurrentBucket] = useState(isUuidDoc ? 'whatsapp_media' : 'documentos_operacionales');
     const [currentMimeType, setCurrentMimeType] = useState(doc?.tipo_contenido || '');
-    const [currentUrl, setCurrentUrl] = useState(doc?.url_archivo);
+    const [currentUrl, setCurrentUrl] = useState(
+        doc?.url_archivo?.startsWith('http') ? doc.url_archivo : null
+    );
     const [isCropping, setIsCropping] = useState(false);
     const [_isSavingCrop, setIsSavingCrop] = useState(false);
 
@@ -45,17 +49,19 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
     const modalRef = useRef(null);
     const renameInputRef = useRef(null);
 
-    const isUuidDoc = typeof doc?.id === 'string' && doc.id.includes('-');
     const { signedUrl, loading: loadingUrl } = useSignedUrl(
         currentStoragePath,
         3600,
-        isUuidDoc ? 'whatsapp_media' : 'documentos_operacionales'
+        currentBucket
     );
 
     useEffect(() => {
+        const uuid = typeof doc?.id === 'string' && doc.id.includes('-');
         setCurrentName(doc?.nombre_archivo || 'Documento');
         setCurrentStoragePath(doc?.url_archivo || null);
+        setCurrentBucket(uuid ? 'whatsapp_media' : 'documentos_operacionales');
         setCurrentMimeType(doc?.tipo_contenido || '');
+        setCurrentUrl(doc?.url_archivo?.startsWith('http') ? doc.url_archivo : null);
     }, [doc?.id, doc?.nombre_archivo, doc?.url_archivo, doc?.tipo_contenido]);
 
     useEffect(() => {
@@ -173,6 +179,7 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
                 .createSignedUrl(storagePath, 3600);
 
             setCurrentStoragePath(storagePath);
+            setCurrentBucket('documentos_operacionales');
             setCurrentMimeType(file.type);
             setCurrentUrl(signedData?.signedUrl || storagePath);
             setCurrentName(nameToSave);
@@ -849,7 +856,7 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
                 isOpen={isCropping}
                 imageUrl={currentUrl}
                 storagePath={currentStoragePath}
-                preferredBucket={isUuidDoc ? 'whatsapp_media' : 'documentos_operacionales'}
+                preferredBucket={currentBucket}
                 initialDocName={currentName}
                 clientId={doc?.id_cliente || doc?.cliente_id}
                 isPdf={isPdf}
