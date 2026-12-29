@@ -66,6 +66,7 @@ const KEEP_CLIENT_FIELD_IDS = new Set([
   'policia_federal', 'fecha_entrada_brasil', 'lugar_entrada_brasil',
   'nombre_madre', 'nombre_padre', 'tramite',
   'de_visto', 'fecha_de_emision_de_visto', 'numero_de_requerimiento_de_bo',
+  'color_de_ojos', 'color_de_pelo', 'color_de_piel',
 ]);
 
 const OCR_INTERNAL_FIELD_IDS = new Set([
@@ -82,7 +83,7 @@ const OCR_LEFTOVER_FIELD_IDS = new Set([
   'numero_inscripcion_folio', 'numero_inscripcion_tomo', 'numero_requerimiento',
   'pin', 'prazo_de_residencia', 'provincia', 'registradora', 'registro_civil',
   'registro_estado_civil', 'tomo_inscripcion', 'validade',
-  'color_de_ojos', 'color_de_pelo', 'color_de_piel', 'estatura',
+  'estatura',
 ]);
 
 function looksLikeDocumentTypeTag(tag) {

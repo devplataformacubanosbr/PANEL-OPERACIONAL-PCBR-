@@ -109,6 +109,40 @@ serve(async (req) => {
         }), { status: 200, headers: corsHeaders });
     }
 
+    if (action === 'get_contact') {
+        const contactId = String(payload.contact_id || '').replace(/\D/g, '');
+        if (!contactId) {
+            return new Response(JSON.stringify({ error: 'Falta el ID de Kommo' }), { status: 400, headers: corsHeaders });
+        }
+
+        const res = await fetch(`${baseUrl}/contacts/${contactId}`, { headers });
+        if (res.status === 204 || res.status === 404) {
+            return new Response(JSON.stringify({ error: 'No se encontró ese contacto en Kommo' }), { status: 404, headers: corsHeaders });
+        }
+        if (!res.ok) {
+            return new Response(JSON.stringify({ error: 'Error al consultar el contacto en Kommo', status: res.status }), { status: 400, headers: corsHeaders });
+        }
+
+        const contact = await res.json();
+        const fields = Array.isArray(contact.custom_fields_values) ? contact.custom_fields_values : [];
+        const fieldValue = (codes: string[]) => {
+            const match = fields.find((f: any) => codes.includes(String(f.field_code || '').toUpperCase()) || codes.includes(String(f.field_name || '').toUpperCase()));
+            const raw = match?.values?.[0]?.value;
+            return raw ? String(raw).trim() : '';
+        };
+
+        const nombre = String(contact.name || [contact.first_name, contact.last_name].filter(Boolean).join(' ') || '').trim();
+        return new Response(JSON.stringify({
+            success: true,
+            contact: {
+                id: String(contact.id),
+                nombre: nombre || `Cliente Kommo ${contact.id}`,
+                telefono: fieldValue(['PHONE', 'TELÉFONO', 'TELEFONO', 'CELULAR']),
+                email: fieldValue(['EMAIL', 'CORREO']),
+            }
+        }), { status: 200, headers: corsHeaders });
+    }
+
     if (action === 'get_pipelines') {
         // Cada pipeline de Kommo trae sus propias etapas embebidas (_embedded.statuses);
         // se usan para armar el mapeo etapa → trámite en KommoSettings.jsx.

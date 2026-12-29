@@ -3,7 +3,8 @@ import { Search, Plus, X, GripVertical } from 'lucide-react';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core';
 import { arrayMove, SortableContext, verticalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { DEFAULT_CLIENT_CATEGORIES } from './clientView.constants';
+import { COLOR_FIELD_OPTIONS, DEFAULT_CLIENT_CATEGORIES } from './clientView.constants';
+import { resolveColorSelectValue } from '../utils/clientFieldParts';
 
 const CATEGORY_ORDER_DEFAULT = DEFAULT_CLIENT_CATEGORIES;
 
@@ -303,6 +304,8 @@ export default function ClientViewEditModal({
                           const isSexo = field.id === 'sexo';
                           const isNombre = field.id === 'nombre';
                           const isDireccion = field.id === 'direccion';
+                          const colorOptions = COLOR_FIELD_OPTIONS[field.id];
+                          const shownColorValue = colorOptions ? resolveColorSelectValue(field.valor, colorOptions) : '';
                           const fieldId = field.id || field.campo_id;
 
                           const updateField = (updates) => {
@@ -392,6 +395,14 @@ export default function ClientViewEditModal({
                                   <select className="form-input" value={field.valor || ''} onChange={e => updateField({ valor: e.target.value })}>
                                     <option value="">Seleccione...</option>
                                     {SEXO_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                                  </select>
+                                ) : colorOptions ? (
+                                  <select className="form-input" value={shownColorValue} onChange={e => updateField({ valor: e.target.value })}>
+                                    <option value="">Seleccione...</option>
+                                    {colorOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                                    {shownColorValue && !colorOptions.some(opt => opt.value === shownColorValue) && (
+                                      <option value={shownColorValue}>{shownColorValue}</option>
+                                    )}
                                   </select>
                                 ) : (
                                   <input type={isNumber ? 'number' : 'text'} className="form-input" value={field.valor || ''} onChange={e => updateField({ valor: e.target.value })} />

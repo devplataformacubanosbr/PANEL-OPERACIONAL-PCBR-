@@ -62,8 +62,11 @@ const useClientData = (clientId) => {
     queryKey: ['formularios', clientId],
     queryFn: () => getFormulariosByClient(clientId),
     enabled: !!clientId,
-    staleTime: STALE_DYNAMIC,
+    staleTime: 15 * 1000,
     gcTime: STALE_DYNAMIC * 2,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchInterval: 20 * 1000,
   });
 
   // ── Contactos duplicados (depende de que el cliente esté cargado) ──────────

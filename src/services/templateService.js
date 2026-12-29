@@ -9,7 +9,7 @@
  */
 
 import { supabase } from '../supabaseClient';
-import { PDFDocument, rgb, StandardFonts, PDFName } from 'pdf-lib';
+import { PDFDocument, rgb, StandardFonts, PDFName } from '@cantoo/pdf-lib';
 import { resizeImageToBase64 } from '../utils/canvasUtils';
 import {
   buildPdfjsSourceOptions,
@@ -31,6 +31,14 @@ import {
   mergeAdjacentDocxRuns,
 } from '../utils/googleDocTemplate';
 import { extractFunctionErrorMessage } from '../utils/errorHandler';
+import {
+  formatDateDdMmYyyy,
+  namePart,
+  parseBirthPlace,
+  sexoMatches,
+  splitFullNameFallback,
+  traitMatches,
+} from '../utils/clientFieldParts';
 
 const BUCKET = 'documentos_operacionales';
 const TABLE = 'plantillas_documentos';
@@ -73,6 +81,12 @@ export async function loadTemplateBytes(urlOrPath) {
 // ──────────────────────────────────────────────
 export const AVAILABLE_CLIENT_FIELDS = [
   { id: 'nombre', label: 'Nombre Completo' },
+  { id: 'nombres', label: 'Nombres' },
+  { id: 'nombres:primero', label: 'Primer Nombre' },
+  { id: 'nombres:segundo', label: 'Segundo Nombre' },
+  { id: 'apellidos', label: 'Apellidos' },
+  { id: 'apellidos:primero', label: 'Primer Apellido' },
+  { id: 'apellidos:segundo', label: 'Segundo Apellido' },
   { id: 'cpf', label: 'CPF' },
   { id: 'rnm', label: 'RNM' },
   { id: 'email', label: 'Email' },
@@ -86,9 +100,14 @@ export const AVAILABLE_CLIENT_FIELDS = [
   { id: 'fecha_nacimiento:anio', label: 'Fecha de Nacimiento (Solo Año YYYY)' },
   { id: 'estado_civil', label: 'Estado Civil' },
   { id: 'sexo', label: 'Sexo' },
+  { id: 'sexo:masculino', label: 'Sexo (Masculino)' },
+  { id: 'sexo:femenino', label: 'Sexo (Femenino)' },
   { id: 'nacionalidad', label: 'Nacionalidad' },
   { id: 'pais', label: 'País de Origen' },
   { id: 'lugar_nacimiento', label: 'Lugar de Nacimiento' },
+  { id: 'lugar_nacimiento:pais', label: 'Nacimiento (País)' },
+  { id: 'lugar_nacimiento:provincia', label: 'Nacimiento (Provincia)' },
+  { id: 'lugar_nacimiento:municipio', label: 'Nacimiento (Municipio)' },
   { id: 'estado_federal', label: 'Estado de Origen' },
   { id: 'ciudad', label: 'Ciudad de Origen' },
   { id: 'fecha_entrada_brasil', label: 'Entrada a Brasil (Completa)' },
@@ -112,7 +131,9 @@ export const AVAILABLE_CLIENT_FIELDS = [
   { id: 'fecha_vencimiento_refugio:anio', label: 'Fecha Vencimiento Refugio (Solo Año)' },
   { id: 'carnet_identidad', label: 'Carnet de Identidad' },
   { id: 'nombre_madre', label: 'Nombre Madre' },
+  { id: 'nombre_madre:primero', label: 'Nombre Madre (Solo primer nombre)' },
   { id: 'nombre_padre', label: 'Nombre Padre' },
+  { id: 'nombre_padre:primero', label: 'Nombre Padre (Solo primer nombre)' },
   { id: 'direccion', label: 'Dirección (Completa)' },
   { id: 'direccion:endereco', label: 'Dirección (Calle / Rua)' },
   { id: 'direccion:numero', label: 'Dirección (Número)' },
@@ -126,8 +147,60 @@ export const AVAILABLE_CLIENT_FIELDS = [
   { id: 'fecha_hoy', label: 'Fecha de Hoy (Completa)' },
   { id: 'fecha_hoy:dia', label: 'Fecha de Hoy (Solo Día DD)' },
   { id: 'fecha_hoy:mes', label: 'Fecha de Hoy (Solo Mes texto)' },
+  { id: 'fecha_hoy:mes_num', label: 'Fecha de Hoy (Solo Mes MM)' },
   { id: 'fecha_hoy:anio', label: 'Fecha de Hoy (Solo Año YYYY)' },
+  { id: 'salida_de_cuba', label: 'Salida de Cuba (Completa)' },
+  { id: 'salida_de_cuba:dia', label: 'Salida de Cuba (Solo Día DD)' },
+  { id: 'salida_de_cuba:mes', label: 'Salida de Cuba (Solo Mes MM)' },
+  { id: 'salida_de_cuba:anio', label: 'Salida de Cuba (Solo Año YYYY)' },
+  { id: 'color_de_ojos:claros', label: 'Ojos claros' },
+  { id: 'color_de_ojos:negros', label: 'Ojos negros' },
+  { id: 'color_de_ojos:pardos', label: 'Ojos pardos' },
+  { id: 'color_de_piel:blanca', label: 'Piel blanca' },
+  { id: 'color_de_piel:negra', label: 'Piel negra' },
+  { id: 'color_de_piel:amarilla', label: 'Piel amarilla' },
+  { id: 'color_de_piel:mestiza', label: 'Piel mestiza' },
+  { id: 'color_de_piel:albina', label: 'Piel albina' },
+  { id: 'color_de_pelo:canoso', label: 'Cabello canoso' },
+  { id: 'color_de_pelo:negro', label: 'Cabello negro' },
+  { id: 'color_de_pelo:rubio', label: 'Cabello rubio' },
+  { id: 'color_de_pelo:castano', label: 'Cabello castaño' },
+  { id: 'color_de_pelo:rojo', label: 'Cabello rojo' },
+  { id: 'color_de_pelo:otros', label: 'Cabello otros' },
 ];
+
+const DATE_FIELD_IDS = new Set([
+  'fecha_nacimiento',
+  'fecha_entrada_brasil',
+  'fecha_emision_pasaporte',
+  'fecha_vencimiento_pasaporte',
+  'fecha_vencimiento_refugio',
+  'salida_de_cuba',
+]);
+
+const TRAIT_FIELD_IDS = new Set([
+  'color_de_ojos',
+  'color_de_piel',
+  'color_de_pelo',
+]);
+
+function readClientValue(clientData, fieldId) {
+  if (!clientData || !fieldId) return '';
+  const direct = clientData[fieldId];
+  if (direct !== undefined && direct !== null && String(direct).trim() !== '') return direct;
+  const custom = clientData.campos_personalizados?.[fieldId];
+  if (custom !== undefined && custom !== null && String(custom).trim() !== '') return custom;
+  return '';
+}
+
+async function loadPdfDocument(bytes) {
+  const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    return await PDFDocument.load(input, { password: '' });
+  } catch {
+    return await PDFDocument.load(input, { ignoreEncryption: true });
+  }
+}
 
 let cachedExtendedFields = null;
 
@@ -558,7 +631,7 @@ export async function fillPdfBytes(templateBytes, mappings, clientData, override
     if (!isPdfBuffer(bytes)) {
       bytes = await wrapImageBytesAsPdf(bytes);
     }
-    const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const pdfDoc = await loadPdfDocument(bytes);
     
     // Explicitly embed a standard font to avoid silent crashes with special chars
     const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -572,6 +645,26 @@ export async function fillPdfBytes(templateBytes, mappings, clientData, override
     
     const form = pdfDoc.getForm();
     const pages = pdfDoc.getPages();
+
+    // Las planillas oficiales suelen venir con valores de ejemplo.
+    // Se limpian los textos antes de volcar los datos del cliente.
+    // Las casillas no se desmarcan en bloque: en estos formularios eso
+    // rompe la apariencia de las que después hay que volver a marcar.
+    try {
+      form.getFields().forEach((field) => {
+        try {
+          if (typeof field.setText === 'function' && typeof field.uncheck !== 'function') {
+            field.setText('');
+          }
+        } catch (clearErr) {
+          console.warn('[templateService] No se pudo limpiar un campo del PDF', clearErr);
+        }
+      });
+    } catch (clearFormErr) {
+      console.warn('[templateService] No se pudo limpiar el formulario PDF', clearFormErr);
+    }
+
+    const checkedFieldNames = new Set();
 
     // Filtrar mapeos puramente de coordenadas si el mismo dato (kommoFieldId) 
     // ya está siendo mapeado por un campo AcroForm interactivo.
@@ -629,8 +722,11 @@ export async function fillPdfBytes(templateBytes, mappings, clientData, override
           const field = form.getField(mapping.pdfFieldName);
           if (field) {
             if (typeof field.setText === 'function') {
-              if (typeof field.enableMultiline === 'function') {
+              if (mapping.multiline && typeof field.enableMultiline === 'function') {
                 field.enableMultiline();
+              }
+              if (typeof field.setFontSize === 'function') {
+                field.setFontSize(mapping.fontSize || 8);
               }
               field.setText(safeValue);
             } else if (typeof field.select === 'function') {
@@ -642,6 +738,9 @@ export async function fillPdfBytes(templateBytes, mappings, clientData, override
             } else if (typeof field.check === 'function') {
               if (isCheckboxChecked(safeValue)) {
                 field.check();
+                checkedFieldNames.add(mapping.pdfFieldName);
+              } else if (typeof field.uncheck === 'function') {
+                field.uncheck();
               }
             }
             fieldSet = true;
@@ -717,9 +816,32 @@ export async function fillPdfBytes(templateBytes, mappings, clientData, override
       }
     }
 
-    // Forzar la regeneración de las apariencias con la fuente Helvetica estándar
     try {
-      form.updateFieldAppearances(helveticaFont);
+      form.getFields().forEach((field) => {
+        try {
+          if (typeof field.uncheck === 'function' && !checkedFieldNames.has(field.getName())) {
+            field.uncheck();
+          }
+        } catch (uncheckErr) {
+          console.warn('[templateService] No se pudo desmarcar una casilla', uncheckErr);
+        }
+      });
+    } catch (uncheckFormErr) {
+      console.warn('[templateService] No se pudieron limpiar las casillas', uncheckFormErr);
+    }
+
+    // Regenerar solo las apariencias de texto. Actualizar también las casillas
+    // con Helvetica deja marcas de formularios oficiales invisibles.
+    try {
+      form.getFields().forEach((field) => {
+        try {
+          if (typeof field.setText === 'function' && typeof field.updateAppearances === 'function') {
+            field.updateAppearances(helveticaFont);
+          }
+        } catch (appearanceErr) {
+          console.warn('[templateService] No se pudo actualizar la apariencia de un texto', appearanceErr);
+        }
+      });
     } catch (e) {
       console.warn("Could not update field appearances:", e);
     }
@@ -827,7 +949,7 @@ export async function generateFilledPDF(templateUrl, mappings, clientData, templ
 export async function getPDFFormFields(templateUrl) {
   try {
     const templateBytes = await fetchTemplateBytes(templateUrl);
-    const pdfDoc = await PDFDocument.load(templateBytes, { ignoreEncryption: true });
+    const pdfDoc = await loadPdfDocument(templateBytes);
     const form = pdfDoc.getForm();
     const fields = form.getFields();
     
@@ -867,7 +989,7 @@ export async function getPdfFormFieldLayouts(templateUrl) {
     if (!isPdfBuffer(templateBytes)) {
       templateBytes = await wrapImageBytesAsPdf(templateBytes);
     }
-    const pdfDoc = await PDFDocument.load(templateBytes, { ignoreEncryption: true });
+    const pdfDoc = await loadPdfDocument(templateBytes);
     const form = pdfDoc.getForm();
     const pages = pdfDoc.getPages();
     const layouts = [];
@@ -941,6 +1063,7 @@ export function getClientFieldValue(clientData, fieldId) {
   if (baseFieldId === 'fecha_hoy') {
     const today = new Date();
     if (modifier === 'dia') return String(today.getDate()).padStart(2, '0');
+    if (modifier === 'mes_num') return String(today.getMonth() + 1).padStart(2, '0');
     if (modifier === 'mes') {
       const meses = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
       return meses[today.getMonth()];
@@ -952,16 +1075,84 @@ export function getClientFieldValue(clientData, fieldId) {
     return `${today.getDate()} de ${meses[today.getMonth()]} de ${today.getFullYear()}`;
   }
 
+  if (baseFieldId === 'nombres' || baseFieldId === 'apellidos') {
+    let raw = readClientValue(clientData, baseFieldId);
+    if (!raw) {
+      const split = splitFullNameFallback(clientData.nombre);
+      raw = split[baseFieldId];
+    }
+    if (modifier === 'primero' || modifier === 'segundo') {
+      let part = namePart(raw, modifier);
+      if (!part && modifier === 'segundo' && baseFieldId === 'nombres') {
+        part = readClientValue(clientData, 'seconde_nom');
+      }
+      if (!part && modifier === 'segundo' && baseFieldId === 'apellidos') {
+        part = readClientValue(clientData, 'second_apellido');
+      }
+      return String(part || '');
+    }
+    return String(raw || '');
+  }
+
+  if (baseFieldId === 'lugar_nacimiento' && modifier) {
+    const extras = {
+      pais_nacimiento: readClientValue(clientData, 'pais_nacimiento'),
+      pais_nacionalidad: readClientValue(clientData, 'pais_nacionalidad') || readClientValue(clientData, 'pais_emision'),
+      pais: readClientValue(clientData, 'pais'),
+      provincia_nacimiento: readClientValue(clientData, 'provincia_nacimiento'),
+      provincia: readClientValue(clientData, 'provincia'),
+      estado_federal: readClientValue(clientData, 'estado_federal'),
+      municipio_nacimiento: readClientValue(clientData, 'municipio_nacimiento'),
+      municipio: readClientValue(clientData, 'municipio'),
+      ciudad: readClientValue(clientData, 'ciudad'),
+      natural_de: readClientValue(clientData, 'natural_de'),
+    };
+    const place = parseBirthPlace(readClientValue(clientData, 'lugar_nacimiento'), extras);
+    if (modifier === 'pais') return place.pais;
+    if (modifier === 'provincia') return place.provincia;
+    if (modifier === 'municipio') return place.municipio;
+  }
+
   let val = clientData ? clientData[baseFieldId] : null;
   // Fallback: los campos dinámicos nuevos (config_campos_clientes) viven en
   // clientes.campos_personalizados y no como columna plana.
   if (!val && clientData?.campos_personalizados) {
     val = clientData.campos_personalizados[baseFieldId];
   }
+  if (!val && baseFieldId === 'direccion') {
+    val = readClientValue(clientData, 'direccion_del_domicilio_en_brasil')
+      || readClientValue(clientData, 'direccion');
+  }
+  if (!val && baseFieldId === 'tomo') {
+    val = readClientValue(clientData, 'tomo_inscripcion')
+      || readClientValue(clientData, 'numero_inscripcion_tomo');
+  }
+  if (!val && baseFieldId === 'folio') {
+    val = readClientValue(clientData, 'folio_inscripcion')
+      || readClientValue(clientData, 'numero_inscripcion_folio');
+  }
   if (!val && baseFieldId !== 'fecha_hoy') return '';
+
+  if (baseFieldId === 'sexo' && (modifier === 'masculino' || modifier === 'femenino')) {
+    return sexoMatches(val, modifier) ? 'Sí' : '';
+  }
+
+  if (TRAIT_FIELD_IDS.has(baseFieldId) && modifier) {
+    return traitMatches(val, modifier) ? 'Sí' : '';
+  }
+
+  if ((baseFieldId === 'nombre_padre' || baseFieldId === 'nombre_madre') && (modifier === 'primero' || modifier === 'segundo')) {
+    return namePart(val, modifier);
+  }
 
   if (modifier) {
     try {
+      const iso = String(val).match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) {
+        if (modifier === 'dia') return iso[3];
+        if (modifier === 'mes') return iso[2];
+        if (modifier === 'anio') return iso[1];
+      }
       let dateObj;
       if (!isNaN(val) && String(val).length >= 10) {
         const isMs = String(val).length > 10;
@@ -1022,6 +1213,9 @@ export function getClientFieldValue(clientData, fieldId) {
         if (modifier === 'cidade_estado') {
           return [dirObj.cidade, dirObj.estado].filter(Boolean).join(' - ');
         }
+        if (modifier === 'cep') {
+          return String(dirObj.cep || readClientValue(clientData, 'cep_domicilio') || readClientValue(clientData, 'cep') || '');
+        }
         return String(dirObj[modifier] || '');
       }
 
@@ -1037,8 +1231,18 @@ export function getClientFieldValue(clientData, fieldId) {
       ].filter(Boolean);
       return parts.join(', ');
     } catch {
+      if (modifier === 'cep') {
+        return String(readClientValue(clientData, 'cep_domicilio') || readClientValue(clientData, 'cep') || '');
+      }
+      if (modifier === 'cidade_estado') {
+        return String(readClientValue(clientData, 'cidade') || readClientValue(clientData, 'estado_federal') || val);
+      }
       return String(val);
     }
+  }
+
+  if (!modifier && DATE_FIELD_IDS.has(baseFieldId)) {
+    return formatDateDdMmYyyy(val);
   }
 
   return String(val);

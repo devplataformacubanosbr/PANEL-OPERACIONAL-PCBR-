@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Asistente IA</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assistant/assistant.css">
+  <style>
+    :root {
+      --primary: #38bdf8;
+      --bg: #0f172a;
+      --border: #334155;
+      --text: #f8fafc;
+    }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, system-ui, sans-serif;
+    }
+    body {
+      padding: 14px;
+      box-sizing: border-box;
+      background-image: radial-gradient(circle at top right, rgba(56, 189, 248, 0.1), transparent 40%);
+    }
+    button {
+      background: var(--primary);
+      color: #0f172a;
+      border: none;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    #sidepanelRoot { height: 100%; }
+    #sidepanelGate {
+      display: none;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div id="sidepanelGate">Abrí el popup de la extensión, configurá Supabase e iniciá sesión con email o Google para usar el asistente.</div>
+  <div id="sidepanelRoot"></div>
+  <script type="module" src="./sidepanel.js"></script>
+</body>
+</html>

@@ -1,10 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { FileText, Copy, Trash2, Eye, CheckCircle, ExternalLink, ChevronDown, ChevronUp } from 'lucide-react';
+import { FileText, Copy, Trash2, Eye, CheckCircle, ExternalLink, ChevronDown, ChevronUp, Send, MessageCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { deleteFormulario, updateFormulario } from '../services/formulariosService';
 import { updateCliente } from '../services/clientesService';
 import { getConfig } from '../services/configService';
+import {
+  createFormEnvio,
+  deleteFormEnvio,
+  listFormDefiniciones,
+  listFormEnviosByClient,
+  sendFormLinkWhatsApp,
+} from '../services/formBuilderService';
+import { publicFormUrl } from '../utils/formAnswerMapping';
 
 export default function ClientForms({
   clientId,
@@ -15,11 +23,15 @@ export default function ClientForms({
   customFieldsConfig = []
 }) {
   const [viewingForm, setViewingForm] = useState(null);
-  const [isSectionExpanded, setIsSectionExpanded] = useState(false);
+  const [isSectionExpanded, setIsSectionExpanded] = useState(true);
   const [formulariosLinks, setFormulariosLinks] = useState([]);
   const [isEditingForm, setIsEditingForm] = useState(false);
   const [editedRespuestas, setEditedRespuestas] = useState({});
   const [isSavingForm, setIsSavingForm] = useState(false);
+  const [definiciones, setDefiniciones] = useState([]);
+  const [envios, setEnvios] = useState([]);
+  const [selectedDefinicionId, setSelectedDefinicionId] = useState('');
+  const [sendingForm, setSendingForm] = useState(false);
 
   const handleSaveEditedForm = async () => {
     setIsSavingForm(true);
@@ -56,14 +68,25 @@ export default function ClientForms({
         'género': 'sexo',
         'fecha de nacimiento': 'fecha_nacimiento',
         'estado civil': 'estado_civil',
-        'nacionalidad': 'nacionalidad'
+        'nacionalidad': 'nacionalidad',
+        'nombre': 'nombre',
+        'teléfono': 'telefono',
+        'telefono': 'telefono',
+        'email': 'email',
+        'lugar de nacimiento': 'lugar_nacimiento',
+        'dirección': 'direccion',
+        'direccion': 'direccion',
+        'país de origen': 'pais',
+        'pais de origen': 'pais',
+        'estado de origen': 'estado_federal',
+        'ciudad de origen': 'ciudad'
       };
 
       let nombres = '';
       let apellidos = '';
 
       Object.entries(viewingForm.respuestas).forEach(([keyRaw, value]) => {
-        if (!value) return;
+        if (!value || String(value).trim().toLowerCase() === 'no tiene') return;
         const key = keyRaw.toLowerCase().trim();
 
         if (key === 'nombres') nombres = value;
@@ -72,10 +95,28 @@ export default function ClientForms({
         let mappedFixed = mappingFijos[key];
         if (mappedFixed && mappedFixed !== 'nombre') {
            clientUpdates[mappedFixed] = value;
+        } else if (key === 'nombre' || key === 'nombre completo') {
+           clientUpdates.nombre = value;
         } else {
+           const extraCustom = {
+             'nombre del padre': 'nombre_padre',
+             'nombre de la madre': 'nombre_madre',
+             'carnet de identidad': 'carnet_identidad',
+             'pasaporte': 'numero_pasaporte',
+             'fecha emisión pasaporte': 'fecha_emision_pasaporte',
+             'fecha vencimiento pasaporte': 'fecha_vencimiento_pasaporte',
+             'rnm': 'rnm',
+             'protocolo de refugio': 'numero_refugio',
+             'fecha vencimiento refugio': 'fecha_vencimiento_refugio',
+             'entrada a brasil': 'fecha_entrada_brasil',
+             'lugar de entrada': 'lugar_entrada_brasil',
+             'policía federal': 'policia_federal',
+             'policia federal': 'policia_federal'
+           };
            const configMatch = customFieldsConfig.find(c => c?.nombre_campo?.toLowerCase().trim() === key);
-           if (configMatch) {
-             customJsonUpdates[configMatch.identificador] = value;
+           const customId = extraCustom[key] || configMatch?.identificador;
+           if (customId) {
+             customJsonUpdates[customId] = value;
              hasCustomUpdates = true;
            }
         }
@@ -126,6 +167,62 @@ export default function ClientForms({
     };
     fetchUrl();
   }, []);
+
+  const loadEnvios = async () => {
+    try {
+      const [defs, sent] = await Promise.all([
+        listFormDefiniciones({ onlyActive: true }),
+        listFormEnviosByClient(clientId),
+      ]);
+      setDefiniciones(defs);
+      setEnvios(sent);
+      if (!selectedDefinicionId && defs[0]?.id) setSelectedDefinicionId(defs[0].id);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  useEffect(() => {
+    if (clientId) loadEnvios();
+    // loadEnvios is recreated each render; clientId is the real trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clientId]);
+
+  const handleCreateEnvio = async (alsoWhatsApp = false) => {
+    if (!selectedDefinicionId) {
+      toast.error('Crea un formulario en Configuración > Formularios');
+      return;
+    }
+    setSendingForm(true);
+    const toastId = toast.loading(alsoWhatsApp ? 'Enviando formulario...' : 'Creando enlace...');
+    try {
+      const envio = await createFormEnvio({
+        definicionId: selectedDefinicionId,
+        clienteId: clientId,
+        idKommo: client?.id_kommo,
+        idLead: client?.id_lead,
+      });
+      await navigator.clipboard.writeText(envio.url);
+      if (alsoWhatsApp) {
+        await sendFormLinkWhatsApp({
+          clienteId: clientId,
+          nombreFormulario: envio.definicion?.nombre || 'formulario',
+          url: envio.url,
+          clienteNombre: client?.nombre,
+        });
+        toast.success('Formulario enviado por WhatsApp y enlace copiado', { id: toastId });
+      } else {
+        toast.success('Enlace del formulario copiado', { id: toastId });
+      }
+      await loadEnvios();
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      console.error(err);
+      toast.error(err.message || 'No se pudo crear el formulario', { id: toastId });
+    } finally {
+      setSendingForm(false);
+    }
+  };
 
   const handleCopyLink = (e, formLink) => {
     e.stopPropagation();
@@ -206,10 +303,40 @@ export default function ClientForms({
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flex: 1, minWidth: '200px' }}>
           <FileText size={18} color="var(--brand-primary)" />
           <h2 style={{ font: 'var(--font-page-title)', margin: 0, fontSize: '1rem' }}>
-            Formularios Externos ({formularios.length})
+            Formulario del cliente ({formularios.length})
           </h2>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+          {definiciones.length > 0 && (
+            <>
+              <select
+                className="form-input"
+                value={selectedDefinicionId}
+                onChange={(e) => setSelectedDefinicionId(e.target.value)}
+                style={{ minWidth: 180, height: 32, fontSize: '0.8rem' }}
+              >
+                {definiciones.map((def) => (
+                  <option key={def.id} value={def.id}>{def.nombre}</option>
+                ))}
+              </select>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={sendingForm}
+                onClick={() => handleCreateEnvio(false)}
+                title="Crear enlace y copiarlo"
+              >
+                <Send size={14} /> Enviar formulario
+              </button>
+              <button
+                className="btn btn-secondary btn-sm"
+                disabled={sendingForm}
+                onClick={() => handleCreateEnvio(true)}
+                title="Enviar enlace por WhatsApp"
+              >
+                <MessageCircle size={14} /> WhatsApp
+              </button>
+            </>
+          )}
           {formulariosLinks.map(fl => (
             <button 
               key={fl.id}
@@ -233,13 +360,87 @@ export default function ClientForms({
       </div>
 
       {isSectionExpanded && (
-        <div style={{ padding: '1.25rem', overflowY: 'auto', maxHeight: '400px' }}>
-          {formularios.length === 0 ? (
+        <div style={{ padding: '1.25rem', overflowY: 'auto', maxHeight: '520px' }}>
+          {envios.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', marginBottom: '1rem' }}>
+              {envios.map((envio) => (
+                <div
+                  key={envio.id}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.75rem',
+                    padding: '0.85rem 1rem',
+                    background: 'var(--color-bg-elevated)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                      {envio.formularios_definiciones?.nombre || 'Formulario'}
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                      {envio.estado === 'completado' ? 'Completado' : 'Pendiente'} · {new Date(envio.creado_en).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    {envio.estado !== 'completado' && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          navigator.clipboard.writeText(publicFormUrl(envio.token));
+                          toast.success('Enlace copiado');
+                        }}
+                      >
+                        <Copy size={14} /> Copiar enlace
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      style={{ color: 'var(--color-danger)' }}
+                      onClick={async () => {
+                        if (!window.confirm('¿Eliminar este envío?')) return;
+                        try {
+                          await deleteFormEnvio(envio, clientId);
+                          await loadEnvios();
+                          if (onRefresh) onRefresh();
+                        } catch (err) {
+                          toast.error(err.message || 'No se pudo eliminar');
+                        }
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {formularios.length === 0 && envios.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '2rem 1rem', color: 'var(--color-text-muted)', fontSize: '0.875rem' }}>
               No hay formularios vinculados a este cliente.
             </div>
-          ) : (
+          ) : formularios.length === 0 ? null : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              {formularios.some((form) => String(form.estado || '').toLowerCase() === 'completado') && (
+                <div style={{ padding: '1rem', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginBottom: '0.75rem' }}>
+                    Formulario ya generado con las respuestas del cliente
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '0.75rem' }}>
+                    {Object.entries(
+                      (formularios.find((form) => String(form.estado || '').toLowerCase() === 'completado') || {}).respuestas || {}
+                    ).map(([key, value]) => (
+                      <div key={key}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>{key}</div>
+                        <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>{renderFormValue(value) || '—'}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {formularios.map(form => (
                 <div 
                   key={form.id}
@@ -357,7 +558,6 @@ export default function ClientForms({
                   {onSendToExtension && (
                     <button className="btn btn-primary" onClick={() => {
                       onSendToExtension();
-                      toast.success('Enviado a la extensión');
                     }}>
                       Enviar a Extensión
                     </button>

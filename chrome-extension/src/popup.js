@@ -1,4 +1,16 @@
-﻿document.addEventListener('DOMContentLoaded', () => {
+﻿import { mountAssistant } from './assistant/ui.js';
+import {
+  copyText,
+  createFormEnvio,
+  listActiveFormDefinitions,
+  listLeadFormEnvios,
+  normalizeLeadId,
+  DEFAULT_DASHBOARD_URL,
+  resolveDashboardBase,
+  sendFormLinkWhatsApp,
+} from './forms.js';
+
+document.addEventListener('DOMContentLoaded', () => {
   const supaUrlInput = document.getElementById('supaUrl');
   const supaKeyInput = document.getElementById('supaKey');
   const groqKeyInput = document.getElementById('groqKey');
@@ -14,17 +26,31 @@
   const btnAutoFillActive = document.getElementById('btnAutoFillActive');
   const tabClientes = document.getElementById('tabClientes');
   const tabPolicia = document.getElementById('tabPolicia');
+  const tabAsistente = document.getElementById('tabAsistente');
   const searchSection = document.getElementById('searchSection');
+  const assistantSection = document.getElementById('assistantSection');
+  const modeTabsBar = document.getElementById('modeTabsBar');
+  let assistantMounted = false;
   const loginSection = document.getElementById('loginSection');
   const loginEmailInput = document.getElementById('loginEmail');
   const loginPasswordInput = document.getElementById('loginPassword');
   const loginErrorDiv = document.getElementById('loginError');
   const btnLogin = document.getElementById('btnLogin');
+  const btnGoogleLogin = document.getElementById('btnGoogleLogin');
   const sessionBar = document.getElementById('sessionBar');
   const sessionEmailSpan = document.getElementById('sessionEmail');
   const btnLogout = document.getElementById('btnLogout');
+  const formSendBox = document.getElementById('formSendBox');
+  const formLeadIdInput = document.getElementById('formLeadId');
+  const formDefinitionSelect = document.getElementById('formDefinitionSelect');
+  const btnCopyFormLink = document.getElementById('btnCopyFormLink');
+  const btnWhatsAppForm = document.getElementById('btnWhatsAppForm');
+  const formSendStatus = document.getElementById('formSendStatus');
+  const formEnviosList = document.getElementById('formEnviosList');
+  let currentActiveClient = null;
 
-  let searchMode = 'clientes'; // 'clientes' | 'policia'
+  let searchMode = 'clientes'; // 'clientes' | 'policia' | 'asistente'
+  let hasActiveClient = false;
   let supaUrl = '';
   let supaKey = '';
   let groqKey = '';
@@ -38,6 +64,17 @@
   let authSession = null; // { access_token, refresh_token, expires_at, email }
 
   const isSessionValid = (s) => !!(s && s.access_token && s.expires_at > Date.now());
+
+  function normalizeDashboardUrl(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    try {
+      const url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+      return url.origin;
+    } catch {
+      return raw.replace(/\/$/, '');
+    }
+  }
 
   function saveSession(session) {
     authSession = session;
@@ -101,11 +138,18 @@
     return res;
   }
 
+  function hideAssistantChrome() {
+    modeTabsBar.style.display = 'none';
+    assistantSection.style.display = 'none';
+    if (formSendBox) formSendBox.style.display = 'none';
+  }
+
   function showConfigOnly() {
     configSection.style.display = 'block';
     loginSection.style.display = 'none';
     sessionBar.style.display = 'none';
     searchSection.style.display = 'none';
+    hideAssistantChrome();
   }
 
   function showLoginUI() {
@@ -113,6 +157,7 @@
     loginSection.style.display = 'block';
     sessionBar.style.display = 'none';
     searchSection.style.display = 'none';
+    hideAssistantChrome();
   }
 
   function showAppUI() {
@@ -120,7 +165,29 @@
     loginSection.style.display = 'none';
     sessionBar.style.display = 'flex';
     sessionEmailSpan.textContent = authSession?.email || '';
-    searchSection.style.display = 'block';
+    modeTabsBar.style.display = 'flex';
+    applySearchMode();
+    setupFormSend();
+  }
+
+  async function ensureAssistantMounted() {
+    if (assistantMounted) return;
+    await mountAssistant(assistantSection, { compact: true });
+    assistantMounted = true;
+  }
+
+  function applySearchMode() {
+    const isAssistant = searchMode === 'asistente';
+    tabClientes.classList.toggle('active', searchMode === 'clientes');
+    tabPolicia.classList.toggle('active', searchMode === 'policia');
+    tabAsistente.classList.toggle('active', isAssistant);
+    searchSection.style.display = isAssistant ? 'none' : 'block';
+    assistantSection.style.display = isAssistant ? 'block' : 'none';
+    activeClientSection.style.display = (!isAssistant && hasActiveClient) ? 'block' : 'none';
+    if (formSendBox) formSendBox.style.display = isAssistant ? 'none' : 'block';
+    if (isAssistant) {
+      ensureAssistantMounted();
+    }
   }
 
   async function tryEnterApp() {
@@ -150,6 +217,7 @@
     const email = loginEmailInput.value.trim();
     const password = loginPasswordInput.value;
     loginErrorDiv.style.display = 'none';
+    loginErrorDiv.style.color = '#ef4444';
 
     if (!supaUrl || !supaKey) {
       loginErrorDiv.textContent = 'Configurá primero la URL y la Anon Key de Supabase.';
@@ -196,10 +264,58 @@
     if (e.key === 'Enter') btnLogin.click();
   });
 
+  async function resolveDashboardForLogin() {
+    const configured = normalizeDashboardUrl(dashboardUrl);
+    if (configured) return configured;
+    const detected = await resolveDashboardBase();
+    if (detected) {
+      dashboardUrl = detected;
+      if (dashboardUrlInput) dashboardUrlInput.value = detected;
+    }
+    return detected;
+  }
+
+  btnGoogleLogin?.addEventListener('click', async () => {
+    loginErrorDiv.style.display = 'none';
+    if (!supaUrl || !supaKey) {
+      loginErrorDiv.textContent = 'Configurá primero la URL y la Anon Key de Supabase.';
+      loginErrorDiv.style.display = 'block';
+      return;
+    }
+    const base = await resolveDashboardForLogin();
+    if (!base) {
+      loginErrorDiv.textContent = 'Configurá la URL del Dashboard para entrar con Google.';
+      loginErrorDiv.style.display = 'block';
+      return;
+    }
+    btnGoogleLogin.disabled = true;
+    btnGoogleLogin.textContent = 'Abriendo Google...';
+    try {
+      await chrome.tabs.create({ url: `${base}/?extension_login=google` });
+      loginErrorDiv.style.color = 'var(--text-muted)';
+      loginErrorDiv.textContent = 'Completá el ingreso con Google en la pestaña que se abrió. Después volvé a abrir la extensión.';
+      loginErrorDiv.style.display = 'block';
+    } catch (err) {
+      loginErrorDiv.style.color = '#ef4444';
+      loginErrorDiv.textContent = err.message || 'No se pudo abrir el ingreso con Google.';
+      loginErrorDiv.style.display = 'block';
+    } finally {
+      btnGoogleLogin.disabled = false;
+      btnGoogleLogin.innerHTML = `<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="width:16px; height:16px;"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path></svg> Continuar con Google`;
+    }
+  });
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.authSession?.newValue) return;
+    authSession = changes.authSession.newValue;
+    if (isSessionValid(authSession)) showAppUI();
+  });
+
   btnLogout.addEventListener('click', () => {
     clearSession();
     resultsList.innerHTML = '';
     searchInput.value = '';
+    searchMode = 'clientes';
     showLoginUI();
   });
 
@@ -217,19 +333,28 @@
       groqKeyInput.value = groqKey;
     }
 
-    if (res.dashboardUrl) {
-      dashboardUrl = res.dashboardUrl;
-      dashboardUrlInput.value = dashboardUrl;
+    dashboardUrl = res.dashboardUrl || DEFAULT_DASHBOARD_URL;
+    dashboardUrlInput.value = dashboardUrl;
+    if (!res.dashboardUrl) {
+      chrome.storage.local.set({ dashboardUrl });
     }
 
     if (res.authSession) {
       authSession = res.authSession;
     }
 
+    if (res.activeClient && res.activeClient.nombre) {
+      hasActiveClient = true;
+      currentActiveClient = res.activeClient;
+      if (formLeadIdInput && res.activeClient.id_lead) {
+        formLeadIdInput.value = res.activeClient.id_lead;
+      }
+    }
+
     tryEnterApp();
 
     if (res.activeClient && res.activeClient.nombre) {
-      activeClientSection.style.display = 'block';
+      activeClientSection.style.display = searchMode === 'asistente' ? 'none' : 'block';
       activeClientName.innerText = res.activeClient.nombre;
 
       const relativesContainer = document.getElementById('activeClientRelatives');
@@ -278,6 +403,8 @@
       loginSection.style.display = 'none';
       sessionBar.style.display = 'none';
       searchSection.style.display = 'none';
+      hideAssistantChrome();
+      if (formSendBox) formSendBox.style.display = 'none';
     } else {
       tryEnterApp();
     }
@@ -287,7 +414,7 @@
     const newUrl = supaUrlInput.value.trim();
     const newKey = supaKeyInput.value.trim();
     const newGroqKey = groqKeyInput.value.trim();
-    const newDashboardUrl = dashboardUrlInput.value.trim().replace(/\/$/, '');
+    const newDashboardUrl = normalizeDashboardUrl(dashboardUrlInput.value);
 
     if (!newUrl || !newKey) {
       alert("Por favor completa la URL y Key de Supabase.");
@@ -319,17 +446,19 @@
   function setSearchMode(mode) {
     if (searchMode === mode) return;
     searchMode = mode;
-    tabClientes.classList.toggle('active', mode === 'clientes');
-    tabPolicia.classList.toggle('active', mode === 'policia');
-    searchInput.placeholder = mode === 'clientes'
-      ? 'Buscar por nombre, pasaporte o CPF...'
-      : 'Buscar por ciudad...';
-    searchInput.value = '';
-    resultsList.innerHTML = '';
+    if (mode !== 'asistente') {
+      searchInput.placeholder = mode === 'clientes'
+        ? 'Buscar por nombre, pasaporte o CPF...'
+        : 'Buscar por ciudad...';
+      searchInput.value = '';
+      resultsList.innerHTML = '';
+    }
+    applySearchMode();
   }
 
   tabClientes.addEventListener('click', () => setSearchMode('clientes'));
   tabPolicia.addEventListener('click', () => setSearchMode('policia'));
+  tabAsistente.addEventListener('click', () => setSearchMode('asistente'));
 
   let searchTimeout;
   searchInput.addEventListener('input', (e) => {
@@ -523,7 +652,7 @@
       const customData = await opsRes.json();
 
       // 3. Obtener trámites (entradas) para extraer los campos personalizados por trámite
-      const entradasRes = await authFetch(`${supaUrl}/rest/v1/entradas?id_cliente=eq.${client.id}&select=datos_personalizados&order=creado_en.desc`);
+      const entradasRes = await authFetch(`${supaUrl}/rest/v1/entradas?id_cliente=eq.${client.id}&select=datos_personalizados,id_lead&order=creado_en.desc`);
       const entradasData = await entradasRes.json();
 
       const fullData = {
@@ -532,6 +661,9 @@
         // en este JSONB. Se cargan primero para que los campos fijos de abajo
         // (que sí siguen siendo columnas) puedan pisarlos si hiciera falta.
         ...(client.campos_personalizados || {}),
+        id: client.id,
+        id_kommo: client.id_kommo,
+        id_lead: (entradasData || []).find((entrada) => entrada?.id_lead)?.id_lead || null,
         nombre: client.nombre,
         cpf: client.cpf,
         email: client.email,
@@ -637,5 +769,88 @@
       alert('Error obteniendo datos completos del cliente.');
       loadingDiv.style.display = 'none';
     }
+  }
+
+  async function refreshFormEnvios() {
+    if (!formEnviosList) return;
+    const leadId = normalizeLeadId(formLeadIdInput?.value);
+    if (!leadId) {
+      formEnviosList.innerHTML = '';
+      return;
+    }
+    try {
+      const envios = await listLeadFormEnvios(leadId);
+      formEnviosList.innerHTML = envios.map((envio) => {
+        const nombre = envio.formularios_definiciones?.nombre || 'Formulario';
+        const estado = envio.estado === 'completado' ? 'Respondido' : 'Pendiente';
+        return `<div style="font-size:11px; color:var(--text-muted);">${nombre} · ${estado}</div>`;
+      }).join('');
+    } catch (_err) {
+      formEnviosList.innerHTML = '';
+    }
+  }
+
+  async function setupFormSend() {
+    if (!formDefinitionSelect || formDefinitionSelect.dataset.ready === '1') return;
+    formDefinitionSelect.dataset.ready = '1';
+
+    try {
+      const defs = await listActiveFormDefinitions();
+      formDefinitionSelect.innerHTML = defs.length
+        ? defs.map((def) => `<option value="${def.id}">${def.nombre}</option>`).join('')
+        : '<option value="">No hay formularios activos</option>';
+    } catch (_err) {
+      formDefinitionSelect.innerHTML = '<option value="">No se pudieron cargar</option>';
+    }
+
+    const setStatus = (text, isError = false) => {
+      if (!formSendStatus) return;
+      formSendStatus.style.color = isError ? '#ef4444' : 'var(--text-muted)';
+      formSendStatus.textContent = text || '';
+    };
+
+    const createAndCopy = async ({ alsoWhatsApp = false } = {}) => {
+      const leadId = normalizeLeadId(formLeadIdInput?.value);
+      const definicionId = formDefinitionSelect.value;
+      if (!leadId) {
+        setStatus('Ingresá el ID de lead para saber de quién son estos datos.', true);
+        return;
+      }
+      if (!definicionId) {
+        setStatus('No hay un formulario activo para enviar.', true);
+        return;
+      }
+      setStatus(alsoWhatsApp ? 'Preparando WhatsApp...' : 'Creando enlace...');
+      try {
+        const envio = await createFormEnvio({
+          definicionId,
+          clienteId: currentActiveClient?.id || null,
+          idLead: leadId,
+        });
+        await copyText(envio.mensaje);
+        if (alsoWhatsApp && envio.cliente?.id) {
+          await sendFormLinkWhatsApp({
+            clienteId: envio.cliente.id,
+            nombreFormulario: envio.definicion?.nombre || 'formulario',
+            url: envio.url,
+            clienteNombre: envio.cliente?.nombre,
+          });
+          setStatus('WhatsApp enviado y mensaje copiado.');
+        } else if (alsoWhatsApp) {
+          setStatus('Mensaje copiado. Pegalo en WhatsApp: todavía no hay ficha en el panel.');
+        } else {
+          setStatus('Enlace copiado. Cuando responda, los datos quedan en el trámite de este lead.');
+        }
+        await refreshFormEnvios();
+      } catch (err) {
+        setStatus(err.message || 'No se pudo crear el enlace.', true);
+      }
+    };
+
+    btnCopyFormLink?.addEventListener('click', () => createAndCopy());
+    btnWhatsAppForm?.addEventListener('click', () => createAndCopy({ alsoWhatsApp: true }));
+    formLeadIdInput?.addEventListener('change', () => refreshFormEnvios());
+    formLeadIdInput?.addEventListener('blur', () => refreshFormEnvios());
+    await refreshFormEnvios();
   }
 });

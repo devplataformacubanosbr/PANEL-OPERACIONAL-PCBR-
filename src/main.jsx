@@ -5,10 +5,12 @@ import App from './App.jsx'
 import { checkLicenseIntegrity } from './security/licenseGuard.js'
 
 const GoogleAuthCallback = lazy(() => import('./features/auth/components/GoogleAuthCallback.jsx'))
+const ExtensionAuthBridge = lazy(() => import('./features/auth/components/ExtensionAuthBridge.jsx'))
 
 // Si esta ventana es el popup de callback de Google auth, renderizamos
 // solo la página de callback (no la app completa) para evitar conflictos
 const IS_GOOGLE_CALLBACK = window.location.search.includes('google_callback=true');
+const IS_EXTENSION_LOGIN = new URLSearchParams(window.location.search).get('extension_login') === 'google';
 
 // Cada deploy reemplaza los archivos de dist/assets con hashes nuevos y borra
 // los viejos. Una pestaña que quedó abierta desde antes del deploy todavía
@@ -56,6 +58,10 @@ if (checkLicenseIntegrity()) {
       {IS_GOOGLE_CALLBACK ? (
         <Suspense fallback={null}>
           <GoogleAuthCallback />
+        </Suspense>
+      ) : IS_EXTENSION_LOGIN ? (
+        <Suspense fallback={null}>
+          <ExtensionAuthBridge />
         </Suspense>
       ) : (
         <App />

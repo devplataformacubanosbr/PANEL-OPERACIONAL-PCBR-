@@ -38,6 +38,8 @@ export default function Header({
   onNavigateToClient,
   recentClients = [],
   onNewClient,
+  onAltaRapida,
+  onEnviarFormulario,
   selectedClientId,
   clientName
 }) {
@@ -388,6 +390,30 @@ export default function Header({
           >
             <Settings size={18} />
           </button>
+        )}
+
+        {onAltaRapida && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onAltaRapida}
+            className="ml-1 text-xs font-medium flex items-center gap-1.5 px-3 py-1.5"
+          >
+            <span className="hidden sm:inline">Alta rápida</span>
+            <span className="sm:hidden">Alta</span>
+          </Button>
+        )}
+
+        {onEnviarFormulario && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onEnviarFormulario}
+            className="ml-1 text-xs font-medium flex items-center gap-1.5 px-3 py-1.5"
+          >
+            <span className="hidden sm:inline">Enviar formulario</span>
+            <span className="sm:hidden">Formulario</span>
+          </Button>
         )}
 
         {/* Botón "+ Nuevo Cliente" */}

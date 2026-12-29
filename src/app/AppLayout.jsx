@@ -39,6 +39,8 @@ import { GlobalDocumentRescueListener } from '../components/GlobalDocumentRescue
 const ClientView = lazy(() => import('../components/ClientView'));
 const ClientListView = lazy(() => import('../components/ClientListView'));
 const NewClientWizard = lazy(() => import('../components/newClientWizard/NewClientWizard'));
+const AltaRapidaModal = lazy(() => import('../components/AltaRapidaModal'));
+const EnviarFormularioModal = lazy(() => import('../components/EnviarFormularioModal'));
 const TeamChat = lazy(() => import('../components/TeamChat'));
 const TeamManagement = lazy(() => import('../components/TeamManagement'));
 const SettingsView = lazy(() => import('../components/SettingsView'));
@@ -112,6 +114,8 @@ export default function AppLayout() {
 
   // --- New Client Modal ---
   const [isNewClientModalOpen, setIsNewClientModalOpen] = useState(false);
+  const [isAltaRapidaOpen, setIsAltaRapidaOpen] = useState(false);
+  const [isEnviarFormularioOpen, setIsEnviarFormularioOpen] = useState(false);
 
   // --- Invitación / recuperación de contraseña ---
   // El link de invite-team-member (o un futuro "olvidé mi contraseña") deja
@@ -183,6 +187,8 @@ export default function AppLayout() {
             onNavigateToClient={navigateToClientTracked}
             recentClients={recentClients}
             onNewClient={() => setIsNewClientModalOpen(true)}
+            onAltaRapida={() => setIsAltaRapidaOpen(true)}
+            onEnviarFormulario={() => setIsEnviarFormularioOpen(true)}
             selectedClientId={selectedClientId}
             clientName={selectedClientName}
           />
@@ -268,6 +274,30 @@ export default function AppLayout() {
               onClientCreated={(client) => {
                 setIsNewClientModalOpen(false);
                 navigateToClientTracked(client.id, client.nombre);
+              }}
+            />
+          )}
+        </Suspense>
+
+        <Suspense fallback={null}>
+          {isAltaRapidaOpen && (
+            <AltaRapidaModal
+              onClose={() => setIsAltaRapidaOpen(false)}
+              onOpenClient={(clientId, clientName) => {
+                setIsAltaRapidaOpen(false);
+                navigateToClientTracked(clientId, clientName);
+              }}
+            />
+          )}
+        </Suspense>
+
+        <Suspense fallback={null}>
+          {isEnviarFormularioOpen && (
+            <EnviarFormularioModal
+              onClose={() => setIsEnviarFormularioOpen(false)}
+              onOpenClient={(clientId, clientName) => {
+                setIsEnviarFormularioOpen(false);
+                navigateToClientTracked(clientId, clientName);
               }}
             />
           )}

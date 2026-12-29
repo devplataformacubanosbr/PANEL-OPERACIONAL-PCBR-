@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Dashboard Auto-Fill</title>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assistant/assistant.css">
   <style>
     :root {
       --primary: #38bdf8;
@@ -18,7 +19,7 @@
 
     body { 
       font-family: 'Inter', system-ui, sans-serif; 
-      width: 340px; 
+      width: 380px; 
       padding: 20px; 
       background: var(--bg); 
       color: var(--text); 
@@ -300,6 +301,8 @@
     #btnLogout:hover { color: white; border-color: var(--text-muted); }
 
     #searchSection { display: none; }
+    #assistantSection { display: none; }
+    #modeTabsBar { display: none; }
   </style>
 </head>
 <body>
@@ -321,12 +324,15 @@
     <div style="font-size: 11px; color: var(--text-muted); margin-top: -8px; margin-bottom: 14px; line-height: 1.4;">
       La key pública (anon), la misma que usa el Dashboard en el navegador — NO la service_role. Con esta sola no alcanza para ver clientes: además tenés que iniciar sesión abajo.
     </div>
-    <label>Groq API Key (Opcional, para IA)</label>
+    <label>Groq API Key (Opcional, solo para el botón IA de autocompletado)</label>
     <input type="password" id="groqKey" placeholder="gsk_...">
-    <label>Dashboard URL (Opcional, seguridad)</label>
-    <input type="text" id="dashboardUrl" placeholder="https://tu-dominio.com">
     <div style="font-size: 11px; color: var(--text-muted); margin-top: -8px; margin-bottom: 14px; line-height: 1.4;">
-      Restringe qué origen puede sincronizar el cliente activo hacia esta extensión. Sin esto, cualquier sitio abierto podría hacerlo (solo localhost queda protegido por defecto).
+      El asistente de la pestaña IA usa la sesión del Dashboard y el proxy del sistema. No hace falta esta clave para chatear.
+    </div>
+    <label>Dashboard URL</label>
+    <input type="text" id="dashboardUrl" placeholder="https://herramientas-devpcbr-dashboard-operacional-pcbr.ess6g1.easypanel.host">
+    <div style="font-size: 11px; color: var(--text-muted); margin-top: -8px; margin-bottom: 14px; line-height: 1.4;">
+      Se usa para armar el enlace público del formulario y para restringir qué origen puede sincronizar el cliente activo. Si el Dashboard está abierto, la extensión lo detecta sola.
     </div>
     <button id="saveConfig">Guardar</button>
   </div>
@@ -338,14 +344,40 @@
     <input type="password" id="loginPassword" placeholder="••••••••" autocomplete="current-password">
     <div id="loginError"></div>
     <button id="btnLogin">Iniciar Sesión</button>
+    <div style="display:flex; align-items:center; gap:8px; margin: 12px 0 10px;">
+      <div style="flex:1; height:1px; background:rgba(255,255,255,0.12);"></div>
+      <span style="font-size:11px; color:var(--text-muted);">O</span>
+      <div style="flex:1; height:1px; background:rgba(255,255,255,0.12);"></div>
+    </div>
+    <button id="btnGoogleLogin" type="button" style="background:#fff; color:#3c4043; display:flex; align-items:center; justify-content:center; gap:8px;">
+      <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style="width:16px; height:16px;">
+        <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"></path>
+        <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"></path>
+        <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"></path>
+        <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"></path>
+      </svg>
+      Continuar con Google
+    </button>
     <div style="font-size: 11px; color: var(--text-muted); margin-top: 10px; line-height: 1.4; text-align: center;">
-      Usá el mismo usuario y contraseña con los que entrás al Dashboard.
+      Usá el mismo email o Google con el que entrás al Dashboard.
     </div>
   </div>
 
   <div id="sessionBar">
     <span id="sessionEmail"></span>
     <button id="btnLogout">Cerrar sesión</button>
+  </div>
+
+  <div id="formSendBox" style="display:none; margin-bottom: 14px; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 12px;">
+    <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">Enviar formulario con ID de lead</div>
+    <input type="text" id="formLeadId" placeholder="ID de lead" style="width:100%; padding:8px 10px; margin-bottom:8px; border-radius:8px; border:1px solid var(--border); background:rgba(15,23,42,0.6); color:white; font-size:12px; box-sizing:border-box;">
+    <select id="formDefinitionSelect" style="width:100%; padding:8px 10px; margin-bottom:8px; border-radius:8px; border:1px solid var(--border); background:rgba(15,23,42,0.6); color:white; font-size:12px;"></select>
+    <div style="display:flex; gap:6px;">
+      <button id="btnCopyFormLink" type="button" style="flex:1;">Copiar enlace</button>
+      <button id="btnWhatsAppForm" type="button" style="flex:1; background:#10b981;">WhatsApp</button>
+    </div>
+    <div id="formSendStatus" style="font-size:11px; color:var(--text-muted); margin-top:8px; line-height:1.4;"></div>
+    <div id="formEnviosList" style="margin-top:8px; display:flex; flex-direction:column; gap:6px;"></div>
   </div>
 
   <div id="activeClientSection">
@@ -358,11 +390,15 @@
     </div>
   </div>
 
+  <div class="mode-tabs" id="modeTabsBar">
+    <button type="button" class="mode-tab active" id="tabClientes">Clientes</button>
+    <button type="button" class="mode-tab" id="tabPolicia">Policía</button>
+    <button type="button" class="mode-tab" id="tabAsistente">IA</button>
+  </div>
+
+  <div id="assistantSection"></div>
+
   <div id="searchSection">
-    <div class="mode-tabs">
-      <button type="button" class="mode-tab active" id="tabClientes">Clientes</button>
-      <button type="button" class="mode-tab" id="tabPolicia">Policía</button>
-    </div>
 
     <div class="search-container">
       <svg class="search-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>

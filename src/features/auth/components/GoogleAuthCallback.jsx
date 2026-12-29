@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../../../shared/config/supabaseClient';
+import {
+  clearExtensionLogin,
+  handoffSessionToExtension,
+  isExtensionLoginPending,
+} from '../extensionAuthBridge';
 
 /**
  * GoogleAuthCallback — Se renderiza SOLO en el popup de autenticación de Google.
@@ -67,7 +72,8 @@ export default function GoogleAuthCallback() {
         }
 
         // ── Paso 5: Esperar onAuthStateChange como último recurso ──
-        if (!providerToken) {
+        const existingSession = (await supabase.auth.getSession()).data?.session || null;
+        if (!providerToken && !(isExtensionLoginPending() && existingSession?.access_token)) {
           console.log('[Callback] Waiting for onAuthStateChange...');
           setStatus('Esperando autorización de Google...');
           providerToken = await new Promise((resolve) => {
@@ -85,10 +91,46 @@ export default function GoogleAuthCallback() {
 
         if (cancelled) return;
 
+        const extensionLogin = isExtensionLoginPending();
+        let session = (await supabase.auth.getSession()).data?.session || null;
+        if (!session && accessToken && refreshToken) {
+          const { data } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          session = data?.session || null;
+        }
+
         // ── Paso 6: Guardar token y cerrar ──
-        if (providerToken) {
+        if (providerToken || (extensionLogin && session?.access_token)) {
           console.log('[Callback] ✓ Token obtained! Saving and closing...');
-          localStorage.setItem('google_provider_token', providerToken);
+          if (providerToken) {
+            localStorage.setItem('google_provider_token', providerToken);
+          }
+
+          if (extensionLogin) {
+            if (!session?.user?.id) {
+              throw new Error('Google no devolvió la sesión del panel.');
+            }
+            const { data: perfil, error: perfilError } = await supabase
+              .from('perfiles')
+              .select('id')
+              .eq('id', session.user.id)
+              .maybeSingle();
+            if (perfilError) throw new Error('No se pudo verificar tu perfil. Intentá de nuevo.');
+            if (!perfil) throw new Error('Tu perfil de usuario no existe o fue desactivado. Contacta a tu administrador.');
+
+            setStatus('Pasando la sesión a la extensión...');
+            const handoff = await handoffSessionToExtension(session);
+            if (!handoff.ok) {
+              throw new Error('No pude hablar con la extensión. Recargala en Chrome y volvé a intentar.');
+            }
+            clearExtensionLogin();
+            setIsSuccess(true);
+            setStatus('Listo. Ya podés volver a la extensión.');
+            return;
+          }
+
           // Restaurar sesión de email si había un backup
           const backup = localStorage.getItem('email_session_backup');
           if (backup) {

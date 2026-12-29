@@ -143,7 +143,7 @@ describe('documentExtractionPolicy', () => {
     assert.equal(isOcrDumpField({ identificador: 'firma_bbox', nombre_campo: 'Firma Bbox (CERTIDAO_NASCIMENTO)' }), true);
     assert.equal(isOcrDumpField({ identificador: 'codigo_caso', nombre_campo: 'Codigo Caso (CERTIFICADO DE NACIMIENTO)' }), true);
     assert.equal(isOcrDumpField({ identificador: 'pin', nombre_campo: 'Pin' }), true);
-    assert.equal(isOcrDumpField({ identificador: 'color_de_ojos', nombre_campo: 'Color de ojos' }), true);
+    assert.equal(isOcrDumpField({ identificador: 'color_de_ojos', nombre_campo: 'Color de ojos' }), false);
     assert.equal(isOcrDumpField({ identificador: 'direccion', nombre_campo: 'Dirección Completa', category_name: 'Informaciones Personales' }), false);
     assert.equal(isOcrDumpField({ identificador: 'numero_pasaporte', nombre_campo: 'Pasaporte' }), false);
     assert.equal(isOcrDumpField({ identificador: 'rnm', nombre_campo: 'RNM' }), false);

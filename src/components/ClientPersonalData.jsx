@@ -6,8 +6,9 @@ import { CSS } from '@dnd-kit/utilities';
 import toast from 'react-hot-toast';
 import { formatDate } from '../utils/dateFormatter';
 import useHorizontalDragScroll from '../hooks/useHorizontalDragScroll';
-import { DEFAULT_CLIENT_CATEGORIES, ESTADO_CIVIL_OPTIONS, SEXO_OPTIONS, toIsoDate, toSlashDate } from './clientView.constants';
+import { COLOR_FIELD_OPTIONS, DEFAULT_CLIENT_CATEGORIES, ESTADO_CIVIL_OPTIONS, SEXO_OPTIONS, toIsoDate, toSlashDate } from './clientView.constants';
 import { isOcrDumpField } from '../utils/documentExtractionPolicy';
+import { resolveColorSelectValue } from '../utils/clientFieldParts';
 
 function SortableFieldRow({ id, children }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
@@ -786,7 +787,9 @@ const ClientPersonalData = ({
             const isNumber = campo.tipo === 'number';
             const isEstadoCivil = campo.id === 'estado_civil';
             const isSexo = campo.id === 'sexo';
+            const colorOptions = COLOR_FIELD_OPTIONS[campo.id];
             const shownValue = pendingEdits[campo.id] !== undefined ? pendingEdits[campo.id] : dato.valor;
+            const shownColorValue = colorOptions ? resolveColorSelectValue(shownValue, colorOptions) : shownValue;
 
             return (
               <div key={campo.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', padding: '0.8rem 0', borderBottom: '1px solid var(--color-border)' }}>
@@ -822,6 +825,19 @@ const ClientPersonalData = ({
                     <option value="">Seleccione...</option>
                     {SEXO_OPTIONS.map(opt => <option key={opt} value={opt}>{opt}</option>)}
                   </select>
+                ) : colorOptions ? (
+                  <select
+                    className="form-input"
+                    value={shownColorValue}
+                    onChange={e => handleSelectCommit(campo, e.target.value, dato.valor)}
+                    style={{ flex: 1, fontSize: '0.875rem', padding: '0.35rem 0.5rem' }}
+                  >
+                    <option value="">Seleccione...</option>
+                    {colorOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                    {shownColorValue && !colorOptions.some(opt => opt.value === shownColorValue) && (
+                      <option value={shownColorValue}>{shownColorValue}</option>
+                    )}
+                  </select>
                 ) : (
                   <input
                     type={isNumber ? 'number' : 'text'}
@@ -850,7 +866,9 @@ const ClientPersonalData = ({
                   const savedThis = savedFieldId === campo.id;
                   const isDate = campo.tipo === 'date' || String(campo.id).includes('fecha');
                   const isNumber = campo.tipo === 'number';
+                  const colorOptions = COLOR_FIELD_OPTIONS[campo.id];
                   const shownValue = pendingEdits[campo.id] !== undefined ? pendingEdits[campo.id] : dato.valor;
+                  const shownColorValue = colorOptions ? resolveColorSelectValue(shownValue, colorOptions) : shownValue;
 
                   return (
                     <SortableFieldRow key={campo.id} id={campo.id}>
@@ -867,6 +885,19 @@ const ClientPersonalData = ({
                             onBlur={() => handleGenericBlur(campo, dato.valor)}
                             style={{ flex: 1, fontSize: '0.875rem', padding: '0.35rem 0.5rem' }}
                           />
+                        ) : colorOptions ? (
+                          <select
+                            className="form-input"
+                            value={shownColorValue}
+                            onChange={e => handleSelectCommit(campo, e.target.value, dato.valor)}
+                            style={{ flex: 1, fontSize: '0.875rem', padding: '0.35rem 0.5rem' }}
+                          >
+                            <option value="">Seleccione...</option>
+                            {colorOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                            {shownColorValue && !colorOptions.some(opt => opt.value === shownColorValue) && (
+                              <option value={shownColorValue}>{shownColorValue}</option>
+                            )}
+                          </select>
                         ) : (
                           <input
                             type={isNumber ? 'number' : 'text'}

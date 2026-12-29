@@ -1,0 +1,116 @@
+.ai-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 420px;
+  gap: 10px;
+}
+
+.ai-shell-compact {
+  min-height: 360px;
+  height: 360px;
+}
+
+.ai-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ai-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ai-subtitle {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-top: 2px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-toolbar-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.ai-icon-btn {
+  width: auto !important;
+  padding: 4px 8px !important;
+  background: transparent !important;
+  color: #94a3b8 !important;
+  border: 1px solid #334155 !important;
+}
+
+.ai-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-suggestions button {
+  width: auto !important;
+  padding: 5px 8px !important;
+  font-size: 11px !important;
+  background: rgba(56, 189, 248, 0.12) !important;
+  color: #e0f2fe !important;
+  border: 1px solid rgba(56, 189, 248, 0.25) !important;
+}
+
+.ai-messages {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.ai-msg {
+  max-width: 92%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.ai-msg-assistant {
+  align-self: flex-start;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid #334155;
+}
+
+.ai-msg-user {
+  align-self: flex-end;
+  background: rgba(14, 165, 233, 0.2);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.ai-composer {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+.ai-composer textarea {
+  flex: 1;
+  resize: none;
+  min-height: 52px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: rgba(15, 23, 42, 0.6);
+  color: white;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.ai-composer button {
+  width: auto !important;
+  padding: 10px 12px !important;
+}

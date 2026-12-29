@@ -7,12 +7,15 @@ import toast from 'react-hot-toast';
 export default function IntegracionesSettings() {
     const { session } = useSession();
     const [formularios, setFormularios] = useState([{ id: Date.now(), name: 'Sisconare', url: '' }]);
+    const [portalUrl, setPortalUrl] = useState('');
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
 
     useEffect(() => {
         const fetchConfig = async () => {
             try {
+                const portal = await getConfig('portal_clientes_url');
+                if (portal) setPortalUrl(portal);
                 const data = await getConfig('formularios_externos_links');
                 if (data) {
                     try {
@@ -51,6 +54,7 @@ export default function IntegracionesSettings() {
         setSaving(true);
         try {
             await setConfig('formularios_externos_links', JSON.stringify(formularios), session?.user?.id);
+            await setConfig('portal_clientes_url', portalUrl.trim().replace(/\/$/, ''), session?.user?.id);
             toast.success('Configuración guardada correctamente');
         } catch (error) {
             console.error('Error saving config:', error);
@@ -82,6 +86,19 @@ export default function IntegracionesSettings() {
 
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+            <div className="glass-panel" style={{ padding: '1.5rem' }}>
+                <h3 style={{ fontSize: '1.125rem', fontWeight: 600, marginBottom: '0.5rem' }}>App de clientes</h3>
+                <p style={{ color: 'var(--color-text-secondary)', fontSize: '0.875rem', lineHeight: '1.5', maxWidth: '600px', marginBottom: '1rem' }}>
+                    URL pública de la app que se incluye en el mensaje de acceso del alta rápida.
+                </p>
+                <input
+                    type="url"
+                    className="form-input"
+                    value={portalUrl}
+                    onChange={(e) => setPortalUrl(e.target.value)}
+                    placeholder="https://tu-app-clientes.com"
+                />
+            </div>
             <div className="glass-panel" style={{ padding: '1.5rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1rem' }}>
                     <div>

@@ -523,7 +523,7 @@ export default function PdfTemplateDesigner({ template, client, onClose, onSaved
                         >
                           <div style={{ flex: 1, overflow: 'hidden', paddingRight: '0.75rem' }}>
                             <p style={{ margin: 0, fontSize: '0.82rem', fontWeight: 600, color: 'var(--color-text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {field.pdfFieldName || field.fieldLabel || fieldDisplayLabel(field, availableFields)}
+                              {field.fieldLabel || fieldDisplayLabel(field, availableFields) || field.pdfFieldName}
                             </p>
                             <p style={{ margin: '0.2rem 0 0', fontSize: '0.65rem', color: 'var(--color-text-muted)' }}>
                               Pág. {(field.page || 0) + 1} · {field.type === 'checkbox' ? 'Casilla' : isCustom ? 'Texto fijo' : 'Texto'}

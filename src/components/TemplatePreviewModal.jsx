@@ -987,7 +987,7 @@ export default function TemplatePreviewModal({ template, client, onClose, onGene
                         marginBottom: '0.4rem', fontWeight: 600,
                       }}>
                         <FileText size={12} />
-                        {mapping.pdfFieldName || mapping.fieldLabel || mapping.fieldId}
+                        {mapping.fieldLabel || mapping.fieldId || mapping.pdfFieldName}
                         {isEmpty && (
                           <span style={{ color: 'var(--color-danger)', fontSize: '0.65rem', marginLeft: 'auto' }}>
                             ¡Vacío!

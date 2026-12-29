@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, Trash2, Sparkles, Edit2, PenTool, Copy, Check, Smartphone, Key, RefreshCw } from 'lucide-react';
 import { formatDate } from '../utils/dateFormatter';
+import { buildPortalAccessMessage, getPortalClientesUrl } from '../services/altaRapidaService';
 
 export default function ClientViewHeader({
   client,
@@ -30,7 +31,12 @@ export default function ClientViewHeader({
   relationsCount = 0,
   openTramitesCount = 0,
 }) {
+  const [portalUrl, setPortalUrl] = useState('');
   const fieldsToRender = configCabecera || ['telefono', 'email'];
+
+  useEffect(() => {
+    getPortalClientesUrl().then(setPortalUrl).catch(() => setPortalUrl(''));
+  }, []);
 
   const getFieldLabel = (fieldId) => {
      if (fieldId === 'cpf') return 'CPF';
@@ -245,7 +251,12 @@ export default function ClientViewHeader({
               <button
                 className="btn btn-ghost"
                 onClick={() => {
-                  const msg = `🔑 *Acceso App PCBR*\n\n📱 Número de Cliente: *${portalCredentials.numero_cliente}*\n🔐 Contraseña: *${portalCredentials.clave_acceso}*\n\n👉 Ingresa a la App: [link]\n\n_Tu acceso es personal, no lo compartas._`;
+                  const msg = buildPortalAccessMessage({
+                    numero: portalCredentials.numero_cliente,
+                    clave: portalCredentials.clave_acceso,
+                    url: portalUrl,
+                    nombre: client?.nombre,
+                  });
                   handleCopy(msg, 'portal-msg');
                 }}
                 title="Copiar mensaje de credenciales"

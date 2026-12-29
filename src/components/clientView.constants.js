@@ -42,6 +42,35 @@ export const SEXO_OPTIONS = [
   "Feminino"
 ];
 
+export const COLOR_OJOS_OPTIONS = [
+  { value: 'CLAROS', label: 'Claros', modifier: 'claros' },
+  { value: 'NEGROS', label: 'Negros', modifier: 'negros' },
+  { value: 'PARDOS', label: 'Pardos', modifier: 'pardos' },
+];
+
+export const COLOR_PIEL_OPTIONS = [
+  { value: 'BLANCA', label: 'Blanca', modifier: 'blanca' },
+  { value: 'NEGRA', label: 'Negra', modifier: 'negra' },
+  { value: 'AMARILLA', label: 'Amarilla', modifier: 'amarilla' },
+  { value: 'MESTIZA', label: 'Mestiza', modifier: 'mestiza' },
+  { value: 'ALBINA', label: 'Albina', modifier: 'albina' },
+];
+
+export const COLOR_PELO_OPTIONS = [
+  { value: 'CANOSO', label: 'Canoso', modifier: 'canoso' },
+  { value: 'NEGRO', label: 'Negro', modifier: 'negro' },
+  { value: 'RUBIO', label: 'Rubio', modifier: 'rubio' },
+  { value: 'CASTANO', label: 'Castaño', modifier: 'castano' },
+  { value: 'ROJO', label: 'Rojo', modifier: 'rojo' },
+  { value: 'OTROS', label: 'Otros', modifier: 'otros' },
+];
+
+export const COLOR_FIELD_OPTIONS = {
+  color_de_ojos: COLOR_OJOS_OPTIONS,
+  color_de_piel: COLOR_PIEL_OPTIONS,
+  color_de_pelo: COLOR_PELO_OPTIONS,
+};
+
 // ── Tipos de documento (subida de archivos y checklist del "PDF Único") ─────
 // Lista ampliada a partir de los documentos reales que componen el "PDF
 // Único" de trámites como el de Florianópolis (CPF, recibo de Sisconare,
@@ -111,6 +140,7 @@ export const SYSTEM_LINKED_FIELD_IDS = new Set([
   'fecha_emision_pasaporte', 'fecha_vencimiento_pasaporte', 'carnet_identidad',
   'policia_federal', 'fecha_entrada_brasil', 'lugar_entrada_brasil',
   'nombre_madre', 'nombre_padre', 'tramite',
+  'color_de_ojos', 'color_de_pelo', 'color_de_piel',
 ]);
 
 // ── Categorías por defecto de "Datos del Cliente" ────────────────────────────

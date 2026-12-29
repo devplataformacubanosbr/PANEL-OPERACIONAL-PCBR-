@@ -63,6 +63,82 @@ const SyncDataModal = lazy(() => import('./SyncDataModal'));
 import useClientData from '../hooks/useClientData';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
 
+function parseCustomFields(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof raw === 'object' ? raw : {};
+}
+
+function splitClientName(client, editFormData = []) {
+  const nameField = (editFormData || []).find((field) => field.id === 'nombre');
+  if (nameField?._nombres || nameField?._apellidos) {
+    return {
+      nombres: String(nameField._nombres || '').trim(),
+      apellidos: String(nameField._apellidos || '').trim(),
+    };
+  }
+
+  const parts = String(client?.nombre || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { nombres: '', apellidos: '' };
+  if (parts.length === 1) return { nombres: parts[0], apellidos: '' };
+
+  let splitIndex = 1;
+  if (parts.length > 2) {
+    splitIndex = parts.length - 2;
+    const custom = parseCustomFields(client.campos_personalizados);
+    const padreName = String(custom.nombre_padre || client.nombre_padre || '').trim().toUpperCase().split(/\s+/);
+    const madreName = String(custom.nombre_madre || client.nombre_madre || '').trim().toUpperCase().split(/\s+/);
+    const upperParts = parts.map((part) => part.toUpperCase());
+    const padreApe1 = padreName.length > 1 ? padreName[padreName.length - 2] : null;
+    const madreApe1 = madreName.length > 1 ? madreName[madreName.length - 2] : null;
+
+    if (padreApe1 && madreApe1) {
+      const childApe1 = upperParts[upperParts.length - 2];
+      const childApe2 = upperParts[upperParts.length - 1];
+      if (!(childApe1 === padreApe1 && childApe2 === madreApe1)) {
+        const padreIdx = upperParts.indexOf(padreApe1);
+        if (padreIdx > 0) splitIndex = padreIdx;
+      }
+    }
+  }
+
+  return {
+    nombres: parts.slice(0, splitIndex).join(' '),
+    apellidos: parts.slice(splitIndex).join(' '),
+  };
+}
+
+function cloneForExtension(value) {
+  return JSON.parse(JSON.stringify(value ?? null));
+}
+
+function waitForExtensionMessage(match, timeoutMs) {
+  return new Promise((resolve) => {
+    const onMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      if (!match(event.data)) return;
+      cleanup();
+      resolve(event.data);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+    };
+    window.addEventListener('message', onMessage);
+  });
+}
+
 export default function ClientView({ clientId, onBack, onNavigateToClient }) {
   const queryClient = useQueryClient();
   const { organization } = useOrganization();
@@ -294,19 +370,28 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
     }
   }, [clientId, onBack]);
 
-  const handleSendToExtension = () => {
+  const handleSendToExtension = async () => {
+    if (!client) {
+      toast.error('No hay datos del cliente para enviar.');
+      return;
+    }
+
     // client.campos_personalizados es el JSONB donde viven los 13 campos
     // migratorios (rnm, numero_pasaporte, nombre_madre, nombre_padre,
     // fecha_entrada_brasil, lugar_entrada_brasil, etc. — ver clientView.constants.js).
     // Sin este spread, `fullData.rnm` / `fullData.nombre_madre` / etc. no
     // existían nunca y la extensión no podía autocompletarlos en SERPRO/PF/MJ.
-    const fullData = { ...(client.campos_personalizados || {}), ...client };
+    const customFields = parseCustomFields(client.campos_personalizados);
+    const fullData = { ...customFields, ...client, campos_personalizados: customFields };
+    Object.entries(customFields).forEach(([key, value]) => {
+      if (value != null && value !== '' && (fullData[key] == null || fullData[key] === '')) {
+        fullData[key] = value;
+      }
+    });
 
-    const nameField = edit.editFormData.find(f => f.id === 'nombre');
-    if (nameField) {
-      if (nameField._nombres) fullData.nombres = nameField._nombres.trim();
-      if (nameField._apellidos) fullData.apellidos = nameField._apellidos.trim();
-    }
+    const { nombres, apellidos } = splitClientName(client, edit.editFormData);
+    if (nombres) fullData.nombres = nombres;
+    if (apellidos) fullData.apellidos = apellidos;
 
     // Inject datos_personalizados de cada trámite (ej. campos específicos del
     // servicio) — solo si el dato no vino ya del cliente o de campos_personalizados.
@@ -356,7 +441,7 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
     }
 
     // Inject relatives data
-    const relatives = relaciones.map(r => {
+    const relatives = (relaciones || []).map(r => {
       if (String(r.cliente_id) === String(clientId)) {
          return { ...r.cliente_secundario, tipo_relacion: r.tipo_relacion };
       } else {
@@ -377,33 +462,54 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
       });
     });
 
-    // El toast ya no asume éxito: el postMessage sale siempre, aunque no haya
-    // extensión instalada o el content script rechace el origen (ver
-    // chrome-extension/src/content/index.js). Sin esta confirmación, un
-    // mismatch de "Dashboard URL" fallaba en silencio y el usuario creía que
-    // los datos se habían mandado cuando en realidad la extensión seguía
-    // con el cliente anterior.
-    let acked = false;
-    const onAck = (event) => {
-      if (event.source !== window || !event.data || event.data.type !== 'DASHBOARD_SYNC_ACK') return;
-      acked = true;
-      window.removeEventListener('message', onAck);
-      if (event.data.ok) {
-        toast.success(`Datos de ${client.nombre} enviados a la extensión.`);
-      } else if (event.data.reason === 'origin_mismatch') {
-        toast.error(`La extensión rechazó el envío: "Dashboard URL" está configurado como "${event.data.configuredUrl}" pero esta página es "${event.data.actualOrigin}". Corregilo en el popup de la extensión.`, { duration: 8000 });
-      } else {
-        toast.error('La extensión rechazó los datos del cliente.');
-      }
-    };
-    window.addEventListener('message', onAck);
-    window.postMessage({ type: 'DASHBOARD_SYNC', clientData: fullData, activeClientRelatives: relatives }, '*');
+    const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    let payload;
+    try {
+      payload = {
+        type: 'DASHBOARD_SYNC',
+        requestId,
+        clientData: cloneForExtension(fullData),
+        activeClientRelatives: cloneForExtension(relatives),
+      };
+    } catch (err) {
+      console.error('[ClientView] No se pudo serializar el cliente para la extensión:', err);
+      toast.error('No se pudieron preparar los datos del cliente para la extensión.');
+      return;
+    }
 
-    setTimeout(() => {
-      if (acked) return;
-      window.removeEventListener('message', onAck);
-      toast.error('La extensión no respondió. ¿Está instalada y habilitada?', { duration: 6000 });
-    }, 1500);
+    const matchesAck = (data) => data?.type === 'DASHBOARD_SYNC_ACK' && (!data.requestId || data.requestId === requestId);
+    const matchesPong = (data) => data?.type === 'DASHBOARD_PONG' || data?.type === 'DASHBOARD_EXTENSION_READY';
+
+    const sendAndWait = async () => {
+      const ackPromise = waitForExtensionMessage(matchesAck, 2500);
+      window.postMessage(payload, window.location.origin);
+      return ackPromise;
+    };
+
+    const toastId = toast.loading(`Enviando datos de ${client.nombre} a la extensión...`);
+    const pongPromise = waitForExtensionMessage(matchesPong, 700);
+    window.postMessage({ type: 'DASHBOARD_PING', requestId }, window.location.origin);
+    await pongPromise;
+    let ack = await sendAndWait();
+
+    if (!ack) {
+      const retryPong = waitForExtensionMessage(matchesPong, 700);
+      window.postMessage({ type: 'DASHBOARD_PING', requestId }, window.location.origin);
+      if (await retryPong) ack = await sendAndWait();
+    }
+
+    if (!ack) {
+      toast.error('La extensión no respondió. Recargá esta pestaña, confirmá que esté habilitada y volvé a enviar.', { id: toastId, duration: 7000 });
+      return;
+    }
+
+    if (ack.ok) {
+      toast.success(`Datos de ${client.nombre} enviados a la extensión.`, { id: toastId });
+    } else if (ack.reason === 'origin_mismatch') {
+      toast.error(`La extensión rechazó el envío: "Dashboard URL" está configurado como "${ack.configuredUrl}" pero esta página es "${ack.actualOrigin}". Corregilo en el popup de la extensión.`, { id: toastId, duration: 8000 });
+    } else {
+      toast.error('La extensión rechazó los datos del cliente.', { id: toastId });
+    }
   };
 
 
@@ -757,6 +863,16 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
             onScanChat={handleScanChat}
             isScanningChat={isScanningChat}
           />
+          <Suspense fallback={null}>
+            <ClientForms
+              clientId={clientId}
+              client={client}
+              formularios={formularios}
+              onRefresh={() => fetchClientData(true)}
+              onSendToExtension={handleSendToExtension}
+              customFieldsConfig={customFieldsConfig}
+            />
+          </Suspense>
           <ClientHistory clientId={clientId} />
         </div>
 
@@ -820,14 +936,6 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
             handleOpenSyncModal={relations.handleOpenSyncModal}
           />
           
-          <ClientForms
-            clientId={clientId}
-            client={client}
-            formularios={formularios}
-            onRefresh={() => fetchClientData(true)}
-            onSendToExtension={handleSendToExtension}
-            customFieldsConfig={customFieldsConfig}
-          />
           <TemplateManager
             defaultExpanded={false}
             client={client}
