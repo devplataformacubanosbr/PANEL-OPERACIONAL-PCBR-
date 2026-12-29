@@ -1,10 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { supabase } from '../supabaseClient';
 import toast from 'react-hot-toast';
 import { getCliente } from '../services/clientesService';
-import { reassignDocument } from '../services/storageService';
-import { analyzeDocumentImage } from '../services/aiService';
-import { resolvePersonAndApplyData } from '../services/clientExtractionService';
+import { reassignDocument, downloadDocumentBlob, saveDocumentClassification } from '../services/storageService';
+import { analyzeIncomingDocument } from '../services/aiService';
+import { resolvePersonAndApplyData, inFlightDocIds } from '../services/clientExtractionService';
 
 /**
  * GlobalIncomingDocumentListener
@@ -26,8 +26,6 @@ import { resolvePersonAndApplyData } from '../services/clientExtractionService';
  * ─────────────────────────────────────────────────────────────────────────────
  */
 export const GlobalIncomingDocumentListener = () => {
-  const inFlightRef = useRef(new Set());
-
   useEffect(() => {
     console.log('[GlobalIncomingDocumentListener] Escuchando documentos entrantes de WhatsApp/Kommo...');
 
@@ -40,57 +38,73 @@ export const GlobalIncomingDocumentListener = () => {
           const doc = payload.new;
           if (!doc || !doc.id || !doc.url_archivo || !doc.cliente_id) return;
 
+          // Los rescates históricos conservan la fecha original del chat.
+          // No volver a pasarlos por OCR: el webhook nuevo ya clasifica lo reciente.
+          const receivedAt = Date.parse(doc.fecha_recepcion || '');
+          if (Number.isFinite(receivedAt) && Date.now() - receivedAt > 30 * 60 * 1000) return;
+
           // Ignorar audios y notas de voz
           const tipoContenido = (doc.tipo_contenido || '').toLowerCase();
           if (tipoContenido.startsWith('audio/')) return;
 
-          // Evitar procesar dos veces el mismo documento
+          const rawName = (doc.nombre_archivo || '');
+          const upperName = rawName.toUpperCase();
+
+          // Si ya viene marcado como borroso o error, no re-procesar
+          if (upperName.includes('BORROSO') || upperName.includes('ERROR')) return;
+
+          // Si kommo-webhook ya lo clasificó y verificó en servidor, evitar doble llamada a Groq:
+          // solo refrescar UI, evaluar PDF Único y extraer firma si aplica.
+          if (doc.verificado === true) {
+            window.dispatchEvent(new CustomEvent('documentProcessed', { detail: { documentId: doc.id, clientId: doc.cliente_id } }));
+            window.dispatchEvent(new CustomEvent('generatePdfUnicoCheck', { detail: { clientId: doc.cliente_id } }));
+            window.dispatchEvent(new CustomEvent('refreshClientData', { detail: { clientId: doc.cliente_id } }));
+
+            const isSignableName = ['PASAPORTE', 'PASSAPORTE', 'CARNET', 'RNM', 'CRNM', 'CEDULA', 'IDENTIDAD'].some(k => upperName.includes(k));
+            if (isSignableName) {
+              try {
+                const blob = await downloadDocumentBlob(doc);
+                const isPdf = tipoContenido === 'application/pdf' || rawName.toLowerCase().endsWith('.pdf');
+                let imgSource = blob;
+                if (isPdf) {
+                  const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
+                  ({ base64: imgSource } = await convertPdfPageToImageBase64(blob));
+                }
+                const cli = await getCliente(doc.cliente_id).catch(() => null);
+                const { autoExtractClientSignature } = await import('../services/autonomousAgentService');
+                await autoExtractClientSignature(doc.cliente_id, imgSource, cli?.nombre || '', () => {}).catch(() => {});
+              } catch {}
+            }
+            return;
+          }
+
+          // Evitar procesar dos veces el mismo documento en paralelo con autonomousAgentService
           const lockKey = String(doc.id);
-          if (inFlightRef.current.has(lockKey)) return;
-          inFlightRef.current.add(lockKey);
+          if (inFlightDocIds.has(lockKey)) return;
+          inFlightDocIds.add(lockKey);
 
           try {
             // Verificar si el documento es analizable (imagen o PDF)
-            const nombre = (doc.nombre_archivo || '').toLowerCase();
+            const nombre = rawName.toLowerCase();
             const isImage = tipoContenido.startsWith('image/') || nombre.endsWith('.jpg') || nombre.endsWith('.jpeg') || nombre.endsWith('.png') || nombre.endsWith('.webp');
             const isPdf = tipoContenido === 'application/pdf' || nombre.endsWith('.pdf');
 
             if (!isImage && !isPdf) return;
 
-            // Descargar blob del storage o fetch directo para URLs firmadas
-            let blob = null;
-            if (doc.url_archivo && doc.url_archivo.startsWith('http')) {
-              try {
-                const resp = await fetch(doc.url_archivo);
-                if (resp.ok) blob = await resp.blob();
-              } catch  {}
-            }
-
-            if (!blob) {
-              let path = doc.url_archivo;
-              if (path && path.startsWith('http')) {
-                const parts = path.split('/whatsapp_media/');
-                path = parts.length === 2 ? decodeURIComponent(parts[1].split('?')[0]) : null;
-              }
-              if (path) {
-                const { data: dlBlob, error: downloadError } = await supabase.storage.from('whatsapp_media').download(path);
-                if (!downloadError && dlBlob) blob = dlBlob;
-              }
-            }
-
+            const blob = await downloadDocumentBlob(doc).catch(() => null);
             if (!blob) {
               console.warn('[GlobalIncomingDocumentListener] No se pudo descargar el archivo para doc #' + doc.id);
               return;
             }
 
-            let fileOrBase64 = blob;
-            if (isPdf) {
-              const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
-              ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(blob));
-            }
+            const fileForAi = new File(
+              [blob],
+              doc.nombre_archivo || (isPdf ? 'documento.pdf' : 'documento.jpg'),
+              { type: tipoContenido || blob.type || (isPdf ? 'application/pdf' : 'image/jpeg') }
+            );
 
             // Analizar con IA de Visión (Groq) con prompts estrictos anti-alucinación
-            const aiData = await analyzeDocumentImage(fileOrBase64);
+            const aiData = await analyzeIncomingDocument(fileForAi);
             if (!aiData) return;
 
             // CASO A: Imagen borrosa o ilegible detectada
@@ -124,7 +138,13 @@ export const GlobalIncomingDocumentListener = () => {
               k => aiData[k] && !['DOCUMENTO_BORROSO', 'ILEGIBLE', 'MOTIVO_ILEGIBLE', 'TIPO_DOCUMENTO'].includes(k)
             ).length > 0;
 
-            if (!tieneDatos) return;
+            if (!tieneDatos) {
+              if (aiData.TIPO_DOCUMENTO && aiData.TIPO_DOCUMENTO !== 'OTRO') {
+                await saveDocumentClassification(doc, aiData).catch(() => {});
+                window.dispatchEvent(new CustomEvent('documentProcessed', { detail: { documentId: doc.id, payment: true } }));
+              }
+              return;
+            }
 
             const currentCliente = await getCliente(doc.cliente_id);
             if (!currentCliente) return;
@@ -141,6 +161,8 @@ export const GlobalIncomingDocumentListener = () => {
               return;
             }
 
+            const finalClientId = targetClient?.id || currentCliente.id;
+
             if (moved) {
               toast.success(
                 `🔀 Documento de WhatsApp "${tipoDoc}" de ${aiData.NOMBRE_COMPLETO || 'familiar'} detectado — ` +
@@ -150,11 +172,7 @@ export const GlobalIncomingDocumentListener = () => {
               );
             } else {
               // Auto-renombrar el documento del titular para mantener orden
-              const formattedName = `${tipoDoc.toUpperCase()} - ${(currentCliente.nombre || aiData.NOMBRE_COMPLETO || '').toUpperCase()}`;
-              await supabase.from('documentos_pendientes').update({
-                nombre_archivo: formattedName,
-                verificado: true
-              }).eq('id', doc.id);
+              await saveDocumentClassification(doc, aiData, { verificado: true });
 
               toast.success(
                 `✨ Documento de WhatsApp "${tipoDoc}" procesado automáticamente para ${currentCliente.nombre}`,
@@ -166,11 +184,10 @@ export const GlobalIncomingDocumentListener = () => {
             const isSignable = tipoDoc.includes('PASAPORTE') || tipoDoc.includes('CARNET') || tipoDoc.includes('RNM') || Boolean(aiData.FIRMA_BBOX?.found);
             if (isSignable) {
               const { autoExtractClientSignature } = await import('../services/autonomousAgentService');
-              await autoExtractClientSignature(finalClientId, fileOrBase64, targetClient?.nombre || currentCliente.nombre, () => {}, aiData.FIRMA_BBOX).catch(() => {});
+              await autoExtractClientSignature(finalClientId, fileForAi, targetClient?.nombre || currentCliente.nombre, () => {}, aiData.FIRMA_BBOX).catch(() => {});
             }
 
             // Notificar a componentes en pantalla para refrescar y evaluar PDF Único
-            const finalClientId = targetClient?.id || currentCliente.id;
             window.dispatchEvent(new CustomEvent('documentProcessed', { detail: { documentId: doc.id, moved, targetClient, clientId: finalClientId } }));
             window.dispatchEvent(new CustomEvent('generatePdfUnicoCheck', { detail: { clientId: finalClientId } }));
             window.dispatchEvent(new CustomEvent('refreshClientData', { detail: { clientId: finalClientId } }));
@@ -178,7 +195,7 @@ export const GlobalIncomingDocumentListener = () => {
           } catch (err) {
             console.error('[GlobalIncomingDocumentListener] Error procesando documento automático:', err);
           } finally {
-            inFlightRef.current.delete(lockKey);
+            inFlightDocIds.delete(lockKey);
           }
         }
       )

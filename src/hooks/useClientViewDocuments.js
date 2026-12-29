@@ -12,10 +12,11 @@ import { useState, useCallback } from 'react';
 import toast from 'react-hot-toast';
 import { supabase } from '../supabaseClient';
 import { handleError } from '../utils/errorHandler';
-import { analyzeDocumentImage } from '../services/aiService';
+import { analyzeIncomingDocument } from '../services/aiService';
 import { resolvePersonAndApplyData, organizeClientDocuments } from '../services/clientExtractionService';
 import { getCliente } from '../services/clientesService';
-import { uploadDocument, deleteDocument, reassignDocument } from '../services/storageService';
+import { uploadDocument, deleteDocument, reassignDocument, saveDocumentClassification } from '../services/storageService';
+import { buildClassifiedDocumentName } from '../utils/documentExtractionPolicy';
 
 export default function useClientViewDocuments({
   clientId,
@@ -51,9 +52,13 @@ export default function useClientViewDocuments({
 
   // ── Toggle verification status ─────────────────────────────────────────────
   const handleToggleDocumentStatus = useCallback(async (doc) => {
+    const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
     const newEstado = doc.estado === 'verificado' ? 'pendiente' : 'verificado';
     try {
-      await supabase.from('documentos_operacionales').update({ estado: newEstado }).eq('id', doc.id);
+      const { error } = isPendiente
+        ? await supabase.from('documentos_pendientes').update({ verificado: newEstado === 'verificado' }).eq('id', doc.id)
+        : await supabase.from('documentos_operacionales').update({ estado: newEstado }).eq('id', doc.id);
+      if (error) throw error;
       queryClient.invalidateQueries({ queryKey: ['documents', clientId] });
     } catch (err) {
       handleError(err, 'Error actualizando estado del documento');
@@ -104,24 +109,15 @@ export default function useClientViewDocuments({
       // Si es imagen o PDF, lanzar análisis IA
       if ((file.type.startsWith('image/') || file.type === 'application/pdf') && docRecord) {
         try {
-          let fileOrBase64 = file;
-          if (file.type === 'application/pdf') {
-            const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
-            ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(file));
-          }
-          const aiData = await analyzeDocumentImage(fileOrBase64, extraCustomFieldsForAi);
+          const aiData = await analyzeIncomingDocument(file, extraCustomFieldsForAi);
           if (aiData && Object.keys(aiData).filter(k => aiData[k]).length > 0) {
             // Auto-renombrar inmediatamente y añadir al estado
-            const tipo = aiData.TIPO_DOCUMENTO || 'DOCUMENTO';
-            const nombre = aiData.NOMBRE_COMPLETO || 'DESCONOCIDO';
-            const newFileName = `${tipo} - ${nombre}`.toUpperCase();
+            const newFileName = buildClassifiedDocumentName(aiData, file.name || docRecord.nombre_archivo);
 
             aiData.NOMBRE_ARCHIVO = newFileName;
 
             if (docRecord) {
-              const isUuid = typeof docRecord.id === 'string' && docRecord.id.includes('-');
-              const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
-              supabase.from(table).update({ nombre_archivo: newFileName }).eq('id', docRecord.id).then(() => fetchClientData());
+              saveDocumentClassification(docRecord, aiData).then(() => fetchClientData()).catch(() => {});
             }
 
             // Guardado automático ANTES de que un operacional lo vea -- solo
@@ -166,11 +162,7 @@ export default function useClientViewDocuments({
                 mismatchHandled = true;
                 if (docRecord) {
                   const isUuid = typeof docRecord.id === 'string' && docRecord.id.includes('-');
-                  const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
-                  await supabase.from(table).update({
-                    nombre_archivo: newFileName,
-                    ...(isUuid ? { verificado: true } : { estado: 'verificado' })
-                  }).eq('id', docRecord.id);
+                  await saveDocumentClassification(docRecord, aiData, isUuid ? { verificado: true } : { estado: 'verificado' });
                   await fetchClientData();
                 }
 
@@ -182,7 +174,7 @@ export default function useClientViewDocuments({
                 if (isSignable) {
                   try {
                     const { autoExtractClientSignature } = await import('../services/autonomousAgentService');
-                    await autoExtractClientSignature(clientId, fileOrBase64, currentCliente?.nombre, () => {}, aiData.FIRMA_BBOX);
+                    await autoExtractClientSignature(clientId, file, currentCliente?.nombre, () => {}, aiData.FIRMA_BBOX);
                   } catch  {}
                 }
 

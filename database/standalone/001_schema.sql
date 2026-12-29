@@ -652,7 +652,7 @@ CREATE TABLE public.pipeline_automatizaciones (
   CONSTRAINT pipeline_automatizaciones_etapa_destino_id_fkey FOREIGN KEY (etapa_destino_id) REFERENCES public.pipeline_etapas(id) ON DELETE SET NULL,
   CONSTRAINT pipeline_automatizaciones_etiqueta_id_fkey FOREIGN KEY (etiqueta_id) REFERENCES public.etiquetas(id) ON DELETE CASCADE,
   CONSTRAINT pipeline_automatizaciones_ia_workflow_id_fkey FOREIGN KEY (ia_workflow_id) REFERENCES public.ia_workflows(id) ON DELETE SET NULL,
-  CONSTRAINT pipeline_automatizaciones_tipo_accion_check CHECK (tipo_accion = ANY (ARRAY['mensaje'::text, 'mover_etapa'::text, 'webhook'::text, 'operario'::text, 'etiqueta'::text]))
+  CONSTRAINT pipeline_automatizaciones_tipo_accion_check CHECK (tipo_accion = ANY (ARRAY['mensaje'::text, 'mover_etapa'::text, 'webhook'::text, 'operario'::text, 'etiqueta'::text, 'ia'::text]))
 );
 
 -- =====================================================================

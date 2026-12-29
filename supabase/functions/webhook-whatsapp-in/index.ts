@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
+import { arePhonesEquivalent, buildPhoneIlikeFilter } from '../_shared/postgrestFilters.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -73,13 +74,17 @@ serve(async (req) => {
         // es el número formateado para mostrar, no sirve para matchear.
         const phoneNumberId = value.metadata?.phone_number_id;
 
+        const cloudMedia = message.image || message.document || message.video || message.audio || null;
         processedMessage = {
           proveedor: 'cloud_api',
           telefono_cliente: message.from,
           nombre_cliente: contact?.profile?.name || 'Cliente',
-          texto: message.text?.body || '[Multimedia]',
+          texto: message.text?.body || cloudMedia?.caption || (cloudMedia ? '[Multimedia]' : '[Multimedia]'),
           numero_instancia: phoneNumberId,
-          timestamp: message.timestamp
+          timestamp: message.timestamp,
+          media_id: cloudMedia?.id || null,
+          media_type: cloudMedia?.mime_type || null,
+          media_name: message.document?.filename || (message.image ? `whatsapp_${Date.now()}.jpg` : null),
         };
       }
     } else if (payload.event === 'messages.upsert' && payload.data) {
@@ -89,13 +94,27 @@ serve(async (req) => {
       
       if (jid && !jid.includes('@g.us')) { // Ignorar grupos
         const telefono = jid.split('@')[0];
+        const msgObj = messageData.message || {};
+        const docMsg = msgObj.documentMessage || msgObj.documentWithCaptionMessage?.message?.documentMessage;
+        const imgMsg = msgObj.imageMessage;
+        const mediaObj = imgMsg || docMsg || null;
+        const mediaMime = mediaObj?.mimetype || null;
+        const mediaName = docMsg?.fileName || (imgMsg ? `whatsapp_${Date.now()}.jpg` : null);
+        const mediaUrl = mediaObj?.url || payload.data?.mediaUrl || null;
+        const mediaBase64 = payload.data?.base64 || msgObj.base64 || null;
+
         processedMessage = {
           proveedor: 'evolution_api',
           telefono_cliente: telefono,
           nombre_cliente: payload.data.pushName || 'Cliente',
-          texto: messageData.message?.conversation || messageData.message?.extendedTextMessage?.text || '[Multimedia]',
+          texto: msgObj.conversation || msgObj.extendedTextMessage?.text || imgMsg?.caption || docMsg?.caption || (mediaName ? `[Archivo] ${mediaName}` : '[Multimedia]'),
           numero_instancia: payload.instance,
-          timestamp: messageData.messageTimestamp
+          timestamp: messageData.messageTimestamp,
+          media_url: mediaUrl,
+          media_base64: mediaBase64,
+          media_type: mediaMime,
+          media_name: mediaName,
+          evolution_message: mediaObj ? payload.data : null,
         };
       }
     }
@@ -117,7 +136,7 @@ serve(async (req) => {
 
     const { data: integracion } = await supabaseClient
       .from('integraciones_whatsapp')
-      .select('id, webhook_secret')
+      .select('id, webhook_secret, api_url, api_key, instancia, proveedor')
       .limit(1)
       .maybeSingle();
 
@@ -129,19 +148,29 @@ serve(async (req) => {
       })
     }
 
-    // Buscar o crear cliente. Un mismo teléfono puede estar en más de un
-    // cliente (familiares que comparten WhatsApp) — .single() rompía con un
-    // error si había más de uno. El "usuario principal" de ese teléfono es,
-    // por convención, el que se registró primero (id más chico).
+    // Buscar o crear cliente normalizando dígitos del teléfono para evitar duplicados
+    // entre formatos (+55..., 55..., sin código país).
     let clienteId = null;
-    const { data: clientesConTelefono } = await supabaseClient
-      .from('clientes')
-      .select('id')
-      .eq('telefono', processedMessage.telefono_cliente)
-      .order('id', { ascending: true })
-      .limit(1);
+    const rawDigits = String(processedMessage.telefono_cliente || '').replace(/\D/g, '');
+    const phoneFilter = buildPhoneIlikeFilter(rawDigits);
+    const { data: clientesConTelefono, error: phoneLookupError } = phoneFilter
+      ? await supabaseClient
+          .from('clientes')
+          .select('id, telefono')
+          .or(phoneFilter)
+          .order('id', { ascending: true })
+          .limit(20)
+      : { data: [], error: null };
 
-    const cliente = clientesConTelefono?.[0] || null;
+    if (phoneLookupError) {
+      console.error('[webhook-whatsapp-in] No se pudo buscar el cliente por teléfono:', phoneLookupError.message);
+      return new Response(JSON.stringify({ error: 'Client lookup failed' }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status: 500
+      });
+    }
+
+    const cliente = (clientesConTelefono || []).find((c: any) => arePhonesEquivalent(c.telefono, processedMessage.telefono_cliente)) || null;
 
     if (cliente) {
       clienteId = cliente.id;
@@ -155,7 +184,109 @@ serve(async (req) => {
         .select('id')
         .single();
 
-      if (!createError && newCliente) clienteId = newCliente.id;
+      if (!createError && newCliente) {
+        clienteId = newCliente.id;
+        const { data: again } = phoneFilter
+          ? await supabaseClient
+              .from('clientes')
+              .select('id, telefono')
+              .or(phoneFilter)
+              .order('id', { ascending: true })
+              .limit(20)
+          : { data: [] };
+        const older = (again || []).find((c: any) => c.id !== newCliente.id && arePhonesEquivalent(c.telefono, processedMessage.telefono_cliente));
+        if (older) {
+          await supabaseClient.from('clientes').delete().eq('id', newCliente.id);
+          clienteId = older.id;
+        }
+      }
+    }
+
+    // Descargar/subir adjunto si llegó media en base64 o URL directa
+    let savedMediaUrl: string | null = null;
+    const rawMediaType = (processedMessage as any).media_type || '';
+    const rawMediaName = (processedMessage as any).media_name || `whatsapp_${Date.now()}`;
+    const isAudio = rawMediaType.startsWith('audio/');
+    const decodeBase64 = (raw: string) => {
+      const cleanB64 = String(raw).replace(/^data:[^;]+;base64,/, '');
+      const bin = atob(cleanB64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+
+    if (clienteId && !isAudio && (
+      (processedMessage as any).media_base64
+      || (processedMessage as any).media_url
+      || (processedMessage as any).media_id
+      || ((processedMessage as any).evolution_message && ((processedMessage as any).media_url || (processedMessage as any).media_type))
+    )) {
+      try {
+        let bytes: Uint8Array | null = null;
+        if ((processedMessage as any).media_base64) {
+          bytes = decodeBase64((processedMessage as any).media_base64);
+        } else if ((processedMessage as any).media_id && integracion?.api_key) {
+          const metaRes = await fetch(`https://graph.facebook.com/v19.0/${(processedMessage as any).media_id}`, {
+            headers: { Authorization: `Bearer ${integracion.api_key}` },
+          });
+          if (metaRes.ok) {
+            const meta = await metaRes.json();
+            if (meta?.url) {
+              const fileRes = await fetch(meta.url, { headers: { Authorization: `Bearer ${integracion.api_key}` } });
+              if (fileRes.ok) bytes = new Uint8Array(await fileRes.arrayBuffer());
+            }
+          }
+        } else if ((processedMessage as any).evolution_message && integracion?.api_url && integracion?.api_key) {
+          const instanceName = (processedMessage as any).numero_instancia || integracion.instancia;
+          const evoRes = await fetch(`${String(integracion.api_url).replace(/\/$/, '')}/chat/getBase64FromMediaMessage/${instanceName}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: integracion.api_key },
+            body: JSON.stringify({ message: (processedMessage as any).evolution_message, convertToMp4: false }),
+          });
+          if (evoRes.ok) {
+            const evoData = await evoRes.json();
+            const b64 = evoData?.base64 || evoData?.base64?.base64;
+            if (typeof evoData?.base64 === 'string') bytes = decodeBase64(evoData.base64);
+            else if (typeof b64 === 'string') bytes = decodeBase64(b64);
+          }
+        }
+
+        if (!bytes && (processedMessage as any).media_url && String((processedMessage as any).media_url).startsWith('http')) {
+          const resp = await fetch((processedMessage as any).media_url);
+          if (resp.ok) {
+            const fetched = new Uint8Array(await resp.arrayBuffer());
+            // Las URLs mmg.whatsapp.net vienen cifradas: un JPEG/PDF real
+            // empieza por magic bytes conocidos. Si no, no guardar basura.
+            const isJpeg = fetched[0] === 0xff && fetched[1] === 0xd8;
+            const isPng = fetched[0] === 0x89 && fetched[1] === 0x50;
+            const isPdf = fetched[0] === 0x25 && fetched[1] === 0x50;
+            const isWebp = fetched[8] === 0x57 && fetched[9] === 0x45;
+            if (isJpeg || isPng || isPdf || isWebp) bytes = fetched;
+          }
+        }
+
+        if (bytes && bytes.byteLength > 0) {
+          const safeName = `${Date.now()}_${rawMediaName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+          const { error: upErr } = await supabaseClient.storage
+            .from('whatsapp_media')
+            .upload(safeName, bytes, { contentType: rawMediaType || 'application/octet-stream', upsert: true });
+          if (!upErr) {
+            const { data: signed } = await supabaseClient.storage.from('whatsapp_media').createSignedUrl(safeName, 315360000);
+            savedMediaUrl = signed?.signedUrl || safeName;
+            await supabaseClient.from('documentos_pendientes').insert({
+              cliente_id: clienteId,
+              telefono: processedMessage.telefono_cliente,
+              url_archivo: savedMediaUrl,
+              nombre_archivo: rawMediaName,
+              tipo_contenido: rawMediaType || 'application/octet-stream',
+              origen: processedMessage.proveedor,
+              verificado: false,
+            });
+          }
+        }
+      } catch (mediaErr) {
+        console.warn('[webhook-whatsapp-in] Error guardando adjunto:', mediaErr);
+      }
     }
 
     // Insertar en tabla mensajes
@@ -171,7 +302,8 @@ serve(async (req) => {
           proveedor: processedMessage.proveedor,
           leido: false,
           remitente: 'incoming',
-          telefono: processedMessage.telefono_cliente
+          telefono: processedMessage.telefono_cliente,
+          ...(savedMediaUrl ? { media_url: savedMediaUrl, media_type: rawMediaType, media_name: rawMediaName } : {}),
         });
     }
 
@@ -182,7 +314,7 @@ serve(async (req) => {
 
   } catch (error) {
     console.error("Error processing webhook:", error);
-    return new Response(JSON.stringify({ error: error.message }), {
+    return new Response(JSON.stringify({ error: (error as Error).message }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 500,
     })

@@ -1,7 +1,16 @@
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {  UploadCloud, FileText, Loader2, Tag, Trash2, Sparkles, Plus, Search, ChevronDown, ChevronUp, AlertCircle, Files, Sliders, CheckCircle2, Settings2 } from 'lucide-react';
 import { getFastopAcciones, getRequisitosTramite } from '../services/tramitesService';
 import { buildSlotsForRequirements, isValidForMerge } from '../services/documentMatcherService';
+import { useAuth } from '../features/auth/context/AuthContext';
+import {
+  buildGuessedDocxMappings,
+  isGoogleDocFile,
+  isWordTemplateRecord,
+  looksLikeGoogleDocLink,
+  parseGoogleDocId,
+  readGoogleDocIdFromFile,
+} from '../utils/googleDocTemplate';
 
 // Cada uno arrastra sus propias dependencias pesadas (pdf-lib, docxtemplater,
 // html2pdf.js, react-quill) — lazy() para que solo se descarguen cuando el
@@ -20,11 +29,16 @@ const GestionarFastopAccionesModal = lazy(() => import('./GestionarFastopAccione
  * Permite subir plantillas, gestionar mapeos y generar copias para un cliente.
  */
 export default function TemplateManager({ client, clienteDatos, entradas, documentos = [], defaultExpanded = false, onGenerate }) {
+  const { loginWithGoogle } = useAuth();
   const [templates, setTemplates] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
-  const [analyzing, setAnalyzing] = useState(null); // templateId being analyzed
+  const [analyzing, setAnalyzing] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [googleDriveReady, setGoogleDriveReady] = useState(
+    () => typeof localStorage !== 'undefined' && Boolean(localStorage.getItem('google_provider_token')),
+  );
+  const pendingGoogleImportRef = useRef(false);
 
   // Modals
   const [editorTemplate, setEditorTemplate] = useState(null);
@@ -34,6 +48,7 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
   // Upload form
   const [showUploadForm, setShowUploadForm] = useState(false);
   const [uploadName, setUploadName] = useState('');
+  const [googleDocUrl, setGoogleDocUrl] = useState('');
 
   // Search
   const [isTemplateExpanded, setIsTemplateExpanded] = useState(defaultExpanded);
@@ -126,6 +141,23 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
     fetchTemplates();
   }, [fetchTemplates]);
 
+  const finishWordTemplateUpload = useCallback(async (record) => {
+    const { getDocxFields, getExtendedClientFields, saveTemplateMapping } = await import('../services/templateService');
+    const [fields, availableFields] = await Promise.all([
+      getDocxFields(record.url_archivo),
+      getExtendedClientFields(),
+    ]);
+    const tags = fields.filter((field) => field.name !== 'ayuda_etiquetas').map((field) => field.name);
+    const guessed = buildGuessedDocxMappings(tags, availableFields).filter((mapping) => mapping.kommoFieldId);
+    let mappedRecord = record;
+    if (guessed.length > 0) {
+      await saveTemplateMapping(record.id, guessed);
+      mappedRecord = { ...record, field_mappings: guessed };
+      await fetchTemplates();
+    }
+    setEditorTemplate(mappedRecord);
+  }, [fetchTemplates]);
+
   const handleUpload = useCallback(async (file) => {
     if (!file) return;
 
@@ -137,9 +169,10 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
     ];
     
     const isDocx = file.name.toLowerCase().endsWith('.docx');
+    const isGoogleDoc = isGoogleDocFile(file);
     
-    if (!allowedTypes.includes(file.type) && !isDocx) {
-      alert('Solo se permiten archivos PDF, Word (.docx), JPEG, PNG o WebP.');
+    if (!allowedTypes.includes(file.type) && !isDocx && !isGoogleDoc) {
+      alert('Solo se permiten archivos PDF, Word (.docx), Google Docs (.gdoc), JPEG, PNG o WebP.');
       return;
     }
 
@@ -147,54 +180,133 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
     setUploading(true);
 
     try {
-      const { uploadTemplate, analyzeTemplateWithAI } = await import('../services/templateService');
-      const { data: record, error } = await uploadTemplate(file, nombre);
+      const {
+        uploadTemplate,
+        analyzeTemplateWithAI,
+        saveTemplateMapping,
+        getPDFFormFields,
+        exportGoogleDocAsDocxFile,
+      } = await import('../services/templateService');
+
+      let workingFile = file;
+      if (isGoogleDoc) {
+        const docId = await readGoogleDocIdFromFile(file);
+        if (!docId) {
+          alert('Google Drive no dejó leer el archivo .gdoc. Pegá el enlace del documento de Google Docs.');
+          return;
+        }
+        workingFile = await exportGoogleDocAsDocxFile({ docId, filename: nombre });
+      }
+
+      const { data: record, error } = await uploadTemplate(workingFile, nombre);
       if (error) { alert('Error: ' + error); return; }
 
       setUploadName('');
+      setGoogleDocUrl('');
       setShowUploadForm(false);
       await fetchTemplates();
 
-      // Auto-analyze con IA SOLO para PDFs e Imágenes
-      const isImageOrPdf = file.type === 'application/pdf' || file.type.startsWith('image/');
+      const isImageOrPdf = workingFile.type === 'application/pdf' || workingFile.type.startsWith('image/');
       if (record && isImageOrPdf) {
         setAnalyzing(record.id);
         try {
-          let base64;
-          if (file.type === 'application/pdf') {
-            const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
-            ({ base64 } = await convertPdfPageToImageBase64(file));
-          } else {
-            base64 = await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.readAsDataURL(file);
-              reader.onload = () => resolve(reader.result);
-              reader.onerror = reject;
-            });
+          let mappedRecord = record;
+          const formFields = workingFile.type === 'application/pdf' ? await getPDFFormFields(record.url_archivo) : [];
+          if (formFields.length === 0) {
+            let base64;
+            if (workingFile.type === 'application/pdf') {
+              const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
+              ({ base64 } = await convertPdfPageToImageBase64(workingFile));
+            } else {
+              base64 = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(workingFile);
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = reject;
+              });
+            }
+            const detectedMappings = await analyzeTemplateWithAI(base64);
+            if (detectedMappings.length > 0) {
+              await saveTemplateMapping(record.id, detectedMappings);
+              mappedRecord = { ...record, field_mappings: detectedMappings };
+              await fetchTemplates();
+            }
           }
-
-          const detectedMappings = await analyzeTemplateWithAI(base64);
-
-          if (detectedMappings.length > 0) {
-            const { saveTemplateMapping } = await import('../services/templateService');
-            await saveTemplateMapping(record.id, detectedMappings);
-            await fetchTemplates();
-          }
+          setEditorTemplate(mappedRecord);
         } catch (aiErr) {
           console.warn('AI analysis failed:', aiErr.message);
+          setEditorTemplate(record);
         } finally {
           setAnalyzing(null);
         }
+      } else if (record && (isGoogleDoc || workingFile.name.toLowerCase().endsWith('.docx'))) {
+        await finishWordTemplateUpload(record);
       }
+    } catch (err) {
+      alert(err.message || 'No se pudo subir la plantilla.');
     } finally {
       setUploading(false);
     }
-  }, [uploadName, fetchTemplates]);
+  }, [uploadName, fetchTemplates, finishWordTemplateUpload]);
+
+  const handleGoogleDocImport = useCallback(async (urlOverride) => {
+    const rawUrl = String(urlOverride || googleDocUrl || '').trim();
+    const docId = parseGoogleDocId(rawUrl);
+    if (!docId) {
+      alert('Pegá un enlace válido de Google Docs.');
+      return;
+    }
+    const nombre = uploadName.trim() || 'Plantilla Google Docs';
+    setUploading(true);
+    try {
+      const { uploadTemplate, exportGoogleDocAsDocxFile } = await import('../services/templateService');
+      const workingFile = await exportGoogleDocAsDocxFile({ docId, url: rawUrl, filename: nombre });
+      const { data: record, error } = await uploadTemplate(workingFile, nombre);
+      if (error) { alert('Error: ' + error); return; }
+      setUploadName('');
+      setGoogleDocUrl('');
+      setShowUploadForm(false);
+      await fetchTemplates();
+      if (record) await finishWordTemplateUpload(record);
+    } catch (err) {
+      alert(err.message || 'No se pudo importar el Google Doc.');
+    } finally {
+      setUploading(false);
+    }
+  }, [googleDocUrl, uploadName, fetchTemplates, finishWordTemplateUpload]);
+
+  useEffect(() => {
+    const onGoogleTokenReady = () => {
+      setGoogleDriveReady(true);
+      if (pendingGoogleImportRef.current && googleDocUrl.trim()) {
+        pendingGoogleImportRef.current = false;
+        handleGoogleDocImport();
+      }
+    };
+    window.addEventListener('google_token_ready', onGoogleTokenReady);
+    return () => window.removeEventListener('google_token_ready', onGoogleTokenReady);
+  }, [googleDocUrl, handleGoogleDocImport]);
+
+  const handleConnectGoogleDrive = useCallback(async () => {
+    pendingGoogleImportRef.current = Boolean(googleDocUrl.trim());
+    try {
+      await loginWithGoogle();
+    } catch (err) {
+      pendingGoogleImportRef.current = false;
+      alert(err.message || 'No se pudo conectar Google Drive.');
+    }
+  }, [googleDocUrl, loginWithGoogle]);
+
+  const isLegacyDocFile = (file) => {
+    const name = String(file?.name || '').toLowerCase();
+    return (name.endsWith('.doc') && !name.endsWith('.docx') && !name.endsWith('.gdoc'))
+      || file?.type === 'application/msword';
+  };
 
   const handleFileInput = (e) => {
     const file = e.target.files?.[0];
     if (file) {
-      if (file.name.toLowerCase().endsWith('.doc') || file.type === 'application/msword') {
+      if (isLegacyDocFile(file)) {
         alert('Por favor, guarda tu documento como .DOCX (versión moderna de Word) en lugar de .DOC antes de subirlo.');
         e.target.value = '';
         return;
@@ -209,9 +321,15 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    const droppedUrl = e.dataTransfer?.getData('text/uri-list') || e.dataTransfer?.getData('text/plain') || '';
+    if (looksLikeGoogleDocLink(droppedUrl)) {
+      setGoogleDocUrl(droppedUrl.trim());
+      handleGoogleDocImport(droppedUrl.trim());
+      return;
+    }
     const file = e.dataTransfer?.files?.[0];
     if (file) {
-      if (file.name.toLowerCase().endsWith('.doc') || file.type === 'application/msword') {
+      if (isLegacyDocFile(file)) {
         alert('Por favor, guarda tu documento como .DOCX (versión moderna de Word) en lugar de .DOC antes de subirlo.');
         return;
       }
@@ -313,13 +431,13 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
                 style={{ position: 'absolute', width: '1px', height: '1px', padding: 0, margin: '-1px', overflow: 'hidden', clip: 'rect(0, 0, 0, 0)', whiteSpace: 'nowrap', borderWidth: 0 }} 
                 onChange={handleFileInput} 
                 disabled={uploading} 
-                accept=".pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,.doc,.jpg,.jpeg,.png,.webp" 
+                accept=".pdf,.docx,.gdoc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.google-apps.document,application/msword,.doc,.jpg,.jpeg,.png,.webp" 
               />
               {uploading ? (
                 <>
                   <Loader2 className="animate-spin" size={36} color="var(--color-primary)" style={{ marginBottom: '1rem' }} />
-                  <div style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--color-primary)' }}>Subiendo y Analizando con IA...</div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '0.5rem' }}>Por favor espera un momento</div>
+                  <div style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--color-primary)' }}>Subiendo y analizando...</div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '0.5rem' }}>Los Google Docs se convierten a Word para mapear las etiquetas</div>
                 </>
               ) : (
                 <>
@@ -338,14 +456,58 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
                   }}>
                     {isDragging ? 'Suelta el archivo aquí' : 'Haz clic o arrastra tu documento aquí'}
                   </div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '0.5rem', display: 'flex', gap: '0.5rem' }}>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '0.5rem', textAlign: 'center', maxWidth: 420 }}>
+                    Podés subir un PDF, un Word o un Google Docs (.gdoc). Si Drive no deja leer el .gdoc, pegá el enlace del documento.
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)', marginTop: '0.5rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
                     <span style={{ background: 'var(--color-bg-elevated)', padding: '2px 8px', borderRadius: '10px' }}>PDF</span>
                     <span style={{ background: 'var(--color-bg-elevated)', padding: '2px 8px', borderRadius: '10px' }}>DOCX</span>
+                    <span style={{ background: 'var(--color-bg-elevated)', padding: '2px 8px', borderRadius: '10px' }}>Google Docs</span>
                     <span style={{ background: 'var(--color-bg-elevated)', padding: '2px 8px', borderRadius: '10px' }}>Imágenes (Max 10MB)</span>
                   </div>
                 </>
               )}
             </label>
+
+            <div style={{ marginTop: '1rem' }}>
+              <label style={{
+                display: 'block', fontSize: '0.75rem', marginBottom: '0.5rem',
+                color: 'var(--color-text-secondary)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em',
+              }}>
+                O pegá el enlace de Google Docs
+              </label>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <input
+                  className="form-input"
+                  type="url"
+                  placeholder="https://docs.google.com/document/d/..."
+                  value={googleDocUrl}
+                  onChange={(e) => setGoogleDocUrl(e.target.value)}
+                  style={{ fontSize: '0.9rem', flex: 1, minWidth: '240px' }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={uploading || !googleDocUrl.trim()}
+                  onClick={() => handleGoogleDocImport()}
+                  style={{ borderRadius: '8px', padding: '0.5rem 1rem' }}
+                >
+                  Importar Google Doc
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={uploading}
+                  onClick={handleConnectGoogleDrive}
+                  style={{ borderRadius: '8px', padding: '0.5rem 1rem' }}
+                >
+                  {googleDriveReady ? 'Google Drive conectado' : 'Conectar Google Drive'}
+                </button>
+              </div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: '0.5rem' }}>
+                Las plantillas privadas de Google Docs necesitan permiso de Drive. Conectá Google y volvé a importar. Al generar, el PDF sale con el mismo formato del documento.
+              </div>
+            </div>
           </div>
         )}
 
@@ -373,7 +535,7 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
                 </div>
                 <h4 style={{ fontSize: '1.2rem', fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: '0.5rem' }}>Tu biblioteca está vacía</h4>
                 <p style={{ fontSize: '0.9rem', lineHeight: 1.5 }}>
-                  Sube tu primer documento PDF o Word, y el sistema detectará los campos automáticamente para que puedas autocompletarlos.
+                  Sube un PDF normal, aunque no tenga campos. Después colocás los datos del cliente encima, igual que en un editor de PDF.
                 </p>
                 <button 
                   className="btn btn-primary" 
@@ -400,7 +562,7 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
               const isAnalyzing = analyzing === template.id;
               
               const isHtml = template.tipo_contenido === 'text/html';
-              const isWord = template.tipo_contenido === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || template.nombre.endsWith('.docx');
+              const isWord = isWordTemplateRecord(template);
               const isPdf = template.tipo_contenido === 'application/pdf';
               
               let iconColor = 'var(--color-info)'; // Default
@@ -498,7 +660,11 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
                             } else {
                               if (isWord) {
                                 const { generateFilledDocx } = await import('../services/templateService');
-                                await generateFilledDocx(template.url_archivo, client, template.nombre, template.field_mappings || []);
+                                const result = await generateFilledDocx(template.url_archivo, client, template.nombre, template.field_mappings || []);
+                                if (result?.error) {
+                                  alert('Error al generar el PDF: ' + result.error);
+                                  return;
+                                }
                                 if (onGenerate) onGenerate();
                               } else {
                                 setPreviewTemplate(template);
@@ -519,7 +685,7 @@ export default function TemplateManager({ client, clienteDatos, entradas, docume
                             className="btn btn-secondary"
                             onClick={() => setEditorTemplate(template)}
                             style={{ padding: '0.4rem', borderRadius: '6px' }}
-                            title="Editar mapeo"
+                            title={isWord ? 'Mapear etiquetas' : 'Mapear y editar PDF'}
                           >
                             <Tag size={14} />
                           </button>

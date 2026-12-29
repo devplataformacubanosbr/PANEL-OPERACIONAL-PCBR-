@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { supabase } from '../../supabaseClient';
 import { mergeContacts } from '../../services/mergeService';
 import {
   getDatabaseHealthReport,
@@ -7,7 +6,9 @@ import {
   normalizeExistingEmails,
   harvestChatEntities,
   normalizeDocumentTypes,
-  synchronizeCustomFields
+  synchronizeCustomFields,
+  syncMissingDocumentsFromSources,
+  findSmartDuplicateGroups
 } from '../../services/dataQualityService';
 import {
   Search,
@@ -150,6 +151,29 @@ export default function MantenimientoSettings() {
     }
   };
 
+  const handleSyncMissingDocs = async () => {
+    setRunningAction('sync_docs');
+    setActionResult(null);
+    const toastId = toast.loading('Rescatando documentos desde chats y formularios...');
+    try {
+      const res = await syncMissingDocumentsFromSources((p) =>
+        setActionProgress(`Revisando adjunto ${p.current} de ${p.total} (${p.rescuedFromChats} de chats, ${p.rescuedFromForms} de formularios)...`)
+      );
+      await fetchHealth();
+      setActionResult({
+        title: 'Rescate de Documentos Completado',
+        message: `Se descargaron/registraron ${res.rescuedFromChats} documentos desde chats de WhatsApp y ${res.rescuedFromForms} desde formularios Tally.`
+      });
+      toast.success('Documentos sincronizados con éxito', { id: toastId });
+    } catch (err) {
+      console.error(err);
+      toast.error('Error al rescatar documentos: ' + err.message, { id: toastId });
+    } finally {
+      setRunningAction(null);
+      setActionProgress(null);
+    }
+  };
+
   // --- Lógica de Duplicados ---
   const findDuplicates = async () => {
     setLoadingDupes(true);
@@ -157,76 +181,9 @@ export default function MantenimientoSettings() {
     setDuplicates([]);
     setSkippedGroups(0);
     try {
-      let allClients = [];
-      let from = 0;
-      const step = 1000;
-
-      while (true) {
-        const { data, error } = await supabase
-          .from('clientes')
-          .select('*')
-          .order('id', { ascending: true })
-          .range(from, from + step - 1);
-
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-
-        allClients = allClients.concat(data);
-        if (data.length < step) break;
-        from += step;
-      }
-
-      const phoneGroups = {};
-      allClients.forEach((client) => {
-        if (client.telefono) {
-          const phone = client.telefono.replace(/\D/g, '');
-          if (phone && phone.length > 5) {
-            if (!phoneGroups[phone]) phoneGroups[phone] = [];
-            phoneGroups[phone].push(client);
-          }
-        }
-      });
-
-      const { data: relationsData, error: relError } = await supabase
-        .from('relaciones_clientes')
-        .select('cliente_id, cliente_relacionado_id');
-
-      if (relError) throw relError;
-
-      const relatedPairs = new Set();
-      if (relationsData) {
-        relationsData.forEach((r) => {
-          relatedPairs.add(`${r.cliente_id}-${r.cliente_relacionado_id}`);
-          relatedPairs.add(`${r.cliente_relacionado_id}-${r.cliente_id}`);
-        });
-      }
-
-      const safeDupes = [];
-      let skipped = 0;
-
-      Object.values(phoneGroups).forEach((group) => {
-        if (group.length > 1) {
-          let hasInternalRelations = false;
-          for (let i = 0; i < group.length; i++) {
-            for (let j = i + 1; j < group.length; j++) {
-              if (relatedPairs.has(`${group[i].id}-${group[j].id}`)) {
-                hasInternalRelations = true;
-                break;
-              }
-            }
-            if (hasInternalRelations) break;
-          }
-
-          if (hasInternalRelations) {
-            skipped++;
-          } else {
-            safeDupes.push(group);
-          }
-        }
-      });
-
-      setDuplicates(safeDupes);
-      setSkippedGroups(skipped);
+      const { groups, skippedFamilyGroups } = await findSmartDuplicateGroups();
+      setDuplicates(groups);
+      setSkippedGroups(skippedFamilyGroups);
     } catch (error) {
       console.error('Error finding duplicates:', error);
       toast.error('Error al buscar duplicados: ' + error.message);
@@ -247,14 +204,33 @@ export default function MantenimientoSettings() {
     let failedCount = 0;
 
     for (let i = 0; i < duplicates.length; i++) {
-      const group = duplicates[i];
+      const groupObj = duplicates[i];
+      const group = Array.isArray(groupObj) ? groupObj : groupObj.clients;
       const sorted = [...group].sort((a, b) => new Date(a.creado_en) - new Date(b.creado_en));
       const target = sorted[0];
       const sources = sorted.slice(1);
 
       try {
-        for (const source of sources) {
-          await mergeContacts(target.id, source.id);
+        const mergedPayload = {};
+        const fieldsToKeep = ['nombre', 'cpf', 'telefono', 'email', 'nacionalidad', 'fecha_nacimiento', 'sexo', 'estado_civil', 'ciudad', 'estado', 'estado_federal', 'direccion'];
+        for (const f of fieldsToKeep) {
+          const val = target[f] || sources.map(s => s[f]).find(v => v && String(v).trim() !== '');
+          if (val) mergedPayload[f] = val;
+        }
+        const mergedCustom = { ...(target.campos_personalizados || {}) };
+        for (const src of sources) {
+          for (const [k, v] of Object.entries(src.campos_personalizados || {})) {
+            if ((mergedCustom[k] === undefined || mergedCustom[k] === null || String(mergedCustom[k]).trim() === '') && v) {
+              mergedCustom[k] = v;
+            }
+          }
+        }
+        if (Object.keys(mergedCustom).length > 0) {
+          mergedPayload.campos_personalizados = mergedCustom;
+        }
+        const mergeResult = await mergeContacts(target.id, sources.map(s => s.id), mergedPayload);
+        if (!mergeResult?.success) {
+          throw new Error(mergeResult?.error || 'La fusión no se completó');
         }
         successCount++;
       } catch (err) {
@@ -512,6 +488,29 @@ export default function MantenimientoSettings() {
                 Estandarizar Tipos
               </button>
             </div>
+
+            {/* Acción 5: Rescatar Documentos de Chats y Formularios */}
+            <div style={{ padding: '1.25rem', background: 'var(--color-bg-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-lg)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--color-text-primary)', fontWeight: 600, marginBottom: '0.4rem' }}>
+                  <FileText size={16} color="#8b5cf6" />
+                  Rescatar Documentos Faltantes
+                </div>
+                <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--color-text-secondary)', lineHeight: 1.4 }}>
+                  Descarga y registra en la documentación de cada cliente los archivos enviados por WhatsApp/Kommo o Tally que aún no aparecen en su pestaña Documentos.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSyncMissingDocs}
+                disabled={!!runningAction}
+                className="btn btn-secondary btn-sm"
+                style={{ marginTop: '1rem', width: '100%' }}
+              >
+                {runningAction === 'sync_docs' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+                Sincronizar Documentos
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -521,7 +520,7 @@ export default function MantenimientoSettings() {
         <div style={{ background: 'var(--color-bg-surface)', padding: '2rem', borderRadius: 'var(--radius-lg)', border: '1px solid var(--color-border)' }}>
           <h3 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600 }}>Fusión Masiva de Contactos Duplicados</h3>
           <p style={{ margin: '0.5rem 0 1.5rem', color: 'var(--color-text-secondary)', fontSize: '0.875rem' }}>
-            Escanea toda la base de datos de clientes buscando números de teléfono duplicados. Identifica y respeta grupos familiares para no fusionar familiares entre sí por error.
+            Escanea toda la base de datos buscando duplicados por teléfono y nombre, teléfono y CPF, o nombres muy similares. El teléfono solo, con nombres distintos, no se fusiona.
           </p>
 
           <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
@@ -576,25 +575,31 @@ export default function MantenimientoSettings() {
             <div style={{ marginTop: '2rem' }}>
               <h4 style={{ fontSize: '1rem', fontWeight: 600, marginBottom: '1rem' }}>Grupos encontrados ({duplicates.length})</h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', maxHeight: '400px', overflowY: 'auto', paddingRight: '0.5rem' }}>
-                {duplicates.map((group, index) => (
-                  <div key={index} style={{ padding: '1rem', background: 'var(--color-bg-canvas)', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-border)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.75rem' }}>
-                      <AlertTriangle size={16} color="var(--color-warning)" />
-                      <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>Teléfono: {group[0].telefono}</span>
-                      <span style={{ fontSize: '0.75rem', color: 'var(--color-text-secondary)', marginLeft: 'auto', background: 'var(--color-bg-surface)', padding: '2px 8px', borderRadius: '12px' }}>
-                        {group.length} contactos
-                      </span>
+                {duplicates.map((groupObj, index) => {
+                  const group = Array.isArray(groupObj) ? groupObj : groupObj.clients;
+                  const reason = Array.isArray(groupObj) ? `Teléfono: ${group[0]?.telefono}` : groupObj.reason;
+                  return (
+                    <div key={index} style={{ padding: '1rem', background: 'var(--color-bg-canvas)', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-border)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.75rem' }}>
+                        <AlertTriangle size={16} color="var(--color-warning)" />
+                        <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>{reason}</span>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--color-text-secondary)', marginLeft: 'auto', background: 'var(--color-bg-surface)', padding: '2px 8px', borderRadius: '12px' }}>
+                          {group.length} contactos
+                        </span>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.5rem' }}>
+                        {group.map((contact) => (
+                          <div key={contact.id} style={{ fontSize: '0.75rem', padding: '0.5rem', background: 'var(--color-bg-surface)', borderRadius: 'var(--radius-sm)' }}>
+                            <div style={{ fontWeight: 500, color: 'var(--color-text-primary)', marginBottom: '2px' }}>{contact.nombre || 'Sin nombre'}</div>
+                            <div style={{ color: 'var(--color-text-muted)' }}>
+                              {contact.cpf ? `CPF: ${contact.cpf}` : (contact.telefono || contact.email || 'Sin datos')}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.5rem' }}>
-                      {group.map((contact) => (
-                        <div key={contact.id} style={{ fontSize: '0.75rem', padding: '0.5rem', background: 'var(--color-bg-surface)', borderRadius: 'var(--radius-sm)' }}>
-                          <div style={{ fontWeight: 500, color: 'var(--color-text-primary)', marginBottom: '2px' }}>{contact.nombre || 'Sin nombre'}</div>
-                          <div style={{ color: 'var(--color-text-muted)' }}>{contact.email || 'Sin email'}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

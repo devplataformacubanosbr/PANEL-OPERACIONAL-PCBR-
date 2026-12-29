@@ -147,15 +147,123 @@ export const createEntrada = async ({ id_cliente, servicio, operario, pipeline_i
     .single();
   if (error) throw error;
   registrarAccionHistorial(id_cliente, 'NUEVO_TRAMITE', `Creó trámite de ${servicio}`);
+
+  if (data?.stage_id) {
+    try {
+      const { runStageAutomations } = await import('./pipelineService');
+      const { data: full } = await supabase
+        .from('entradas')
+        .select('*, clientes(nombre)')
+        .eq('id', data.id)
+        .maybeSingle();
+      await runStageAutomations(data.stage_id, full || data);
+    } catch (autoErr) {
+      console.error('[tramitesService] Error ejecutando automatizaciones de la etapa inicial:', autoErr);
+    }
+  }
+
   return data;
 };
 
+const ESTADO_TO_STAGE_CODE = {
+  pendiente: 'entrante',
+  esperando_docs: 'esperando_cliente',
+  procesando: 'esperando',
+  cancelada: 'cobranza',
+  completada: 'logrado',
+};
+
+async function enqueueAgendamientoIfNeeded(entradaId) {
+  const { data: entrada } = await supabase
+    .from('entradas')
+    .select('servicio, id_cliente, datos_personalizados')
+    .eq('id', entradaId)
+    .maybeSingle();
+
+  if (!entrada?.servicio || !entrada.servicio.toUpperCase().includes('AGENDAMIENTO')) return;
+
+  const { data: cliente } = await supabase
+    .from('clientes')
+    .select('fecha_nacimiento, estado_federal, ciudad')
+    .eq('id', entrada.id_cliente)
+    .maybeSingle();
+  if (!cliente) return;
+
+  const { data: existing } = await supabase
+    .from('agendamientos_pendientes')
+    .select('id, estado')
+    .eq('entrada_id', entradaId)
+    .in('estado', ['pendiente', 'procesando'])
+    .limit(1);
+  if (existing && existing.length > 0) return;
+
+  const dp = entrada.datos_personalizados || {};
+  await supabase.from('agendamientos_pendientes').insert({
+    entrada_id: entradaId,
+    cliente_id: entrada.id_cliente,
+    requerimento: dp.requerimento || dp.Requerimento || '',
+    dataNascimento: cliente.fecha_nacimiento || dp.dataNascimento || '',
+    uf: cliente.estado_federal || dp.uf || '',
+    ciudad: cliente.ciudad || dp.ciudad || '',
+    posto: dp.posto || dp.Posto || '',
+    estado: 'pendiente',
+  });
+}
+
 export const updateEntradaEstado = async (id, estado_tramite) => {
+  const { data: entrada, error: loadErr } = await supabase
+    .from('entradas')
+    .select('*, clientes(nombre)')
+    .eq('id', id)
+    .maybeSingle();
+  if (loadErr) throw loadErr;
+  if (!entrada) throw new Error('Trámite no encontrado');
+
+  const codigo = ESTADO_TO_STAGE_CODE[estado_tramite];
+  let stage = null;
+  if (entrada.pipeline_id && codigo) {
+    const { data } = await supabase
+      .from('pipeline_etapas')
+      .select('*')
+      .eq('pipeline_id', entrada.pipeline_id)
+      .eq('codigo', codigo)
+      .eq('activo', true)
+      .maybeSingle();
+    stage = data || null;
+  }
+
+  if (stage) {
+    const prevStageId = entrada.stage_id;
+    await updateEntradaStage(id, stage);
+    if (String(prevStageId || '') !== String(stage.id)) {
+      try {
+        const { runStageAutomations } = await import('./pipelineService');
+        await runStageAutomations(stage.id, {
+          ...entrada,
+          estado_tramite,
+          stage_id: stage.id,
+          pipeline_id: stage.pipeline_id,
+        });
+      } catch (autoErr) {
+        console.error('[tramitesService] Error ejecutando automatizaciones de etapa:', autoErr);
+      }
+    }
+    return;
+  }
+
   const { error } = await supabase
     .from('entradas')
     .update({ estado_tramite })
     .eq('id', id);
   if (error) throw error;
+
+  if (estado_tramite === 'procesando') {
+    try {
+      await enqueueAgendamientoIfNeeded(id);
+    } catch (e) {
+      console.error('[tramitesService] Error enviando a agendamientos_pendientes:', e);
+    }
+  }
 };
 
 /**
@@ -180,36 +288,7 @@ export const updateEntradaStage = async (id, stage) => {
   // Cuando se mueve a "procesando" (ej. "esperando"), mandamos la orden al bot.
   if (nuevoEstadoTramite === 'procesando' || stage.codigo === 'esperando') {
     try {
-      const { data: entrada } = await supabase
-        .from('entradas')
-        .select('servicio, id_cliente, datos_personalizados')
-        .eq('id', id)
-        .single();
-
-      if (entrada && entrada.servicio && entrada.servicio.toUpperCase().includes('AGENDAMIENTO')) {
-        const { data: cliente } = await supabase
-          .from('clientes')
-          .select('fecha_nacimiento, estado_federal, ciudad')
-          .eq('id', entrada.id_cliente)
-          .single();
-
-        if (cliente) {
-          const dp = entrada.datos_personalizados || {};
-          const payload = {
-            entrada_id: id,
-            cliente_id: entrada.id_cliente,
-            requerimento: dp.requerimento || dp.Requerimento || '',
-            dataNascimento: cliente.fecha_nacimiento || dp.dataNascimento || '',
-            uf: cliente.estado_federal || dp.uf || '',
-            ciudad: cliente.ciudad || dp.ciudad || '',
-            posto: dp.posto || dp.Posto || '',
-            estado: 'pendiente'
-          };
-          
-          // Intentar insertar si no existe
-          await supabase.from('agendamientos_pendientes').insert(payload);
-        }
-      }
+      await enqueueAgendamientoIfNeeded(id);
     } catch (e) {
       console.error('[tramitesService] Error enviando a agendamientos_pendientes:', e);
     }

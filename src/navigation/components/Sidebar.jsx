@@ -146,7 +146,7 @@ export default function Sidebar({
             label="Piloto Automático"
             active={currentView === 'agent'}
             isExpanded={isExpanded}
-            onClick={() => handleNavClick(navigateToAgent || openControlCenter)}
+            onClick={() => (navigateToAgent || openControlCenter)()}
             badge={
               <span
                 className={cn(

@@ -3,6 +3,7 @@ import { supabase } from '../../supabaseClient';
 import { LoadingSpinner } from '../LoadingSpinner';
 import { Plus, Trash2, Pencil, ArrowUp, ArrowDown, Check, X, RotateCcw } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { isOcrDumpField } from '../../utils/documentExtractionPolicy';
 
 const CATEGORIAS = [
   'Informaciones Personales',
@@ -227,7 +228,7 @@ export default function ConfigCamposClientesSettings() {
         <div>
           <h2 style={{ margin: 0, fontSize: '1.25rem', color: 'var(--color-text-primary)' }}>Campos Base</h2>
           <p style={{ margin: '0.25rem 0 0', fontSize: '0.875rem', color: 'var(--color-text-secondary)' }}>
-            Define campos nuevos que aparecerán en la ficha de tus clientes (Ej: Profesión), organizados por categoría. Puedes editarlos y reordenarlos después de creados.
+            Define campos nuevos que aparecerán en la ficha de tus clientes (Ej: Profesión), organizados por categoría. Puedes editarlos y reordenarlos después de creados. Los restos que la lectura antigua sacó de los documentos no se muestran aquí.
           </p>
         </div>
         <button className="btn btn-primary" onClick={() => setIsAdding(true)} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -278,7 +279,7 @@ export default function ConfigCamposClientesSettings() {
       ) : (
         categoriasPresentes.map(cat => {
           const grupo = campos
-            .filter(c => c.categoria === cat)
+            .filter(c => c.categoria === cat && !isOcrDumpField(c))
             .sort((a, b) => (a.orden || 0) - (b.orden || 0));
           if (grupo.length === 0) return null;
 

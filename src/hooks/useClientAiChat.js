@@ -2,9 +2,11 @@ import { useState, useEffect, useCallback } from 'react';
 import toast from 'react-hot-toast';
 import { supabase } from '../supabaseClient';
 import { chatWithClientContext } from '../services/aiService';
+import { getDocuments } from '../services/storageService';
+import { describeDocumentForAssistant } from '../utils/documentExtractionPolicy';
 import { getChatHistoryFromN8n } from '../services/crmBridgeService';
 
-export default function useClientAiChat(client, clienteDatos = [], entradas = []) {
+export default function useClientAiChat(client, documentos = [], entradas = []) {
   const [isAiChatOpen, setIsAiChatOpen] = useState(false);
   const [aiChatMessages, setAiChatMessages] = useState([]);
   const [aiChatInput, setAiChatInput] = useState('');
@@ -35,14 +37,19 @@ export default function useClientAiChat(client, clienteDatos = [], entradas = []
       // Fetch notas from Supabase
       const { data: notasData } = await supabase
         .from('mensajes')
-        .select('*')
+        .select('texto, remitente, fecha_recepcion, media_name, media_type, media_url')
         .eq('cliente_id', client.id)
-        .order('fecha_recepcion', { ascending: false });
+        .order('fecha_recepcion', { ascending: false })
+        .limit(40);
 
-      const notasText = (notasData && notasData.length > 0) 
-        ? "Historial de Chat de WhatsApp (Kommo):\n" + notasData.map(n => {
+      const notasOrdenadas = (notasData || []).slice().reverse();
+      const notasText = notasOrdenadas.length > 0
+        ? "Historial de Chat de WhatsApp (Kommo):\n" + notasOrdenadas.map(n => {
             const remitente = (!n.remitente || n.remitente === 'incoming') ? 'Cliente' : 'Agente';
-            return `- [${new Date(n.fecha_recepcion).toLocaleString()}] ${remitente}: ${n.texto}`;
+            const adjunto = n.media_url
+              ? ` [adjunto: ${n.media_name || n.media_type || 'archivo'}]`
+              : '';
+            return `- [${new Date(n.fecha_recepcion).toLocaleString()}] ${remitente}: ${n.texto || ''}${adjunto}`;
           }).join('\n')
         : "";
 
@@ -60,10 +67,10 @@ export default function useClientAiChat(client, clienteDatos = [], entradas = []
     }
   }, [isAiChatOpen, loadChatHistory]);
 
-  const handleSendAiMessage = useCallback(async () => {
-    if (!aiChatInput.trim() || !client) return;
+  const handleSendAiMessage = useCallback(async (overrideText) => {
+    const userMessage = (typeof overrideText === 'string' ? overrideText : aiChatInput).trim();
+    if (!userMessage || !client) return;
 
-    const userMessage = aiChatInput.trim();
     setAiChatInput('');
     setIsAiChatLoading(true);
 
@@ -80,11 +87,19 @@ export default function useClientAiChat(client, clienteDatos = [], entradas = []
         setCrmContext(currentCrmContext);
       }
 
+      let currentDocs = documentos || [];
+      try {
+        currentDocs = await getDocuments(client.id);
+      } catch (docErr) {
+        console.warn('[useClientAiChat] No se pudieron refrescar los documentos:', docErr);
+      }
+
       const supabaseCtx = {
         cliente: client,
-        datos: clienteDatos,
+        documentos: (currentDocs || []).map((doc) => describeDocumentForAssistant(doc)),
         tramites: entradas,
       };
+      // chatWithClientContext sanitiza credenciales del portal antes de armar el prompt.
 
       const response = await chatWithClientContext(userMessage, newMessages, supabaseCtx, currentCrmContext);
       setAiChatMessages(prev => [...prev, { role: 'assistant', content: response }]);
@@ -100,7 +115,7 @@ export default function useClientAiChat(client, clienteDatos = [], entradas = []
 	aiChatInput,
 	aiChatMessages,
 	client,
-	clienteDatos,
+	documentos,
 	entradas,
 	crmContext
 ]);

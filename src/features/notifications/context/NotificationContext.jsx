@@ -1,14 +1,21 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../../../shared/config/supabaseClient';
+import { useAuth } from '../../auth/context/AuthContext';
 
 const NotificationContext = createContext(null);
 
 export const NotificationProvider = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [notificaciones, setNotificaciones] = useState([]);
   const [showNotifMenu, setShowNotifMenu] = useState(false);
 
   // Fetch initial notifications
   useEffect(() => {
+    if (!isAuthenticated) {
+      setNotificaciones([]);
+      return undefined;
+    }
+
     let cancelled = false;
 
     const fetchNotifs = async () => {
@@ -49,7 +56,7 @@ export const NotificationProvider = ({ children }) => {
       cancelled = true;
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [isAuthenticated]);
 
   const markNotifAsRead = useCallback(async (id) => {
     let removedItem = null;

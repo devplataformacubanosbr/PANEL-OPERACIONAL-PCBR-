@@ -17,6 +17,20 @@ import {
   stampSignaturesOnPdfBytes,
   wrapImageBytesAsPdf,
 } from '../utils/pdfSignatureUtils';
+import {
+  hexToRgb01,
+  isCheckboxChecked,
+  mappingOverrideKey,
+  normalizeMapping,
+  shrinkFontSizeToFit,
+  wrapTextLines,
+} from '../utils/templateFieldLayout';
+import {
+  DOCX_MIME,
+  detectDocxDelimiters,
+  mergeAdjacentDocxRuns,
+} from '../utils/googleDocTemplate';
+import { extractFunctionErrorMessage } from '../utils/errorHandler';
 
 const BUCKET = 'documentos_operacionales';
 const TABLE = 'plantillas_documentos';
@@ -48,6 +62,10 @@ async function fetchTemplateBytes(urlOrPath) {
     throw new Error(`Error al descargar el archivo: HTTP ${res.status} ${res.statusText}`);
   }
   return await res.arrayBuffer();
+}
+
+export async function loadTemplateBytes(urlOrPath) {
+  return fetchTemplateBytes(urlOrPath);
 }
 
 // ──────────────────────────────────────────────
@@ -179,10 +197,14 @@ export async function uploadTemplate(file, nombre) {
   try {
     const ext = file.name.split('.').pop().toLowerCase();
     const uniqueName = `plantillas/${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`;
+    const mimeType = file.type
+      || (ext === 'pdf' ? 'application/pdf' : '')
+      || (ext === 'docx' ? DOCX_MIME : '')
+      || (ext === 'html' ? 'text/html' : '');
 
     const { error: uploadError } = await supabase.storage
       .from(BUCKET)
-      .upload(uniqueName, file, { upsert: false });
+      .upload(uniqueName, file, { upsert: false, contentType: mimeType || undefined });
 
     if (uploadError) throw uploadError;
 
@@ -191,7 +213,7 @@ export async function uploadTemplate(file, nombre) {
       .insert({
         nombre: nombre || file.name,
         url_archivo: uniqueName,
-        tipo_contenido: file.type,
+        tipo_contenido: mimeType || file.type,
         field_mappings: [],
       })
       .select()
@@ -203,6 +225,84 @@ export async function uploadTemplate(file, nombre) {
     console.error('[templateService] uploadTemplate error:', err);
     return { data: null, error: err.message };
   }
+}
+
+function prepareDocxZip(PizZip, templateBytes) {
+  const zip = new PizZip(templateBytes);
+  Object.keys(zip.files)
+    .filter((name) => name.startsWith('word/') && name.endsWith('.xml'))
+    .forEach((name) => {
+      const xml = zip.file(name)?.asText();
+      if (xml) zip.file(name, mergeAdjacentDocxRuns(xml));
+    });
+  return zip;
+}
+
+function extractDocxPlainText(zip) {
+  return Object.keys(zip.files)
+    .filter((name) => name.endsWith('.xml') && name.startsWith('word/'))
+    .map((name) => zip.file(name).asText().replace(/<[^>]+>/g, ''))
+    .join('\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '');
+}
+
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function googleDocDocxFileName(filename, fallback) {
+  return String(filename || fallback || 'plantilla-google-docs')
+    .replace(/\.gdoc$/i, '')
+    .replace(/[^\w.\- áéíóúÁÉÍÓÚñÑ]+/g, '_')
+    .trim() || 'plantilla-google-docs';
+}
+
+async function exportDriveDocxInBrowser(docId, accessToken) {
+  if (!docId || !accessToken) return null;
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(docId)}/export?mimeType=${encodeURIComponent(DOCX_MIME)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b) return bytes;
+  } catch {
+    // El proxy de Supabase sigue siendo el camino principal si Drive bloquea CORS.
+  }
+  return null;
+}
+
+export async function exportGoogleDocAsDocxFile({ docId, url, filename }) {
+  const googleAccessToken = typeof localStorage !== 'undefined'
+    ? localStorage.getItem('google_provider_token')
+    : null;
+
+  const browserBytes = await exportDriveDocxInBrowser(docId, googleAccessToken);
+  if (browserBytes) {
+    return new File([browserBytes], `${googleDocDocxFileName(filename)}.docx`, { type: DOCX_MIME });
+  }
+
+  const { data, error } = await supabase.functions.invoke('gdoc-export-proxy', {
+    body: {
+      docId: docId || undefined,
+      url: url || undefined,
+      googleAccessToken: googleAccessToken || undefined,
+    },
+  });
+  if (error) throw new Error(await extractFunctionErrorMessage(error));
+  if (data?.error) throw new Error(data.error);
+  if (!data?.base64) throw new Error('Google Docs no devolvió el archivo Word.');
+
+  const bytes = base64ToUint8Array(data.base64);
+  return new File(
+    [bytes],
+    `${googleDocDocxFileName(filename, data.filename)}.docx`,
+    { type: DOCX_MIME },
+  );
 }
 
 // ──────────────────────────────────────────────
@@ -388,45 +488,18 @@ REGLAS:
         messages: messagesPayload,
         temperature: 0.1,
         max_tokens: 8192,
-        response_format: { type: "json_object" }
+        response_format: { type: "json_object" },
+        reasoning_effort: 'none',
+        reasoning_format: 'hidden',
       }
     });
 
-    if (!error && data && !data.error) {
-      raw = data.choices?.[0]?.message?.content?.trim() || '[]';
+    if (error || data?.error) {
+      throw new Error(error?.message || data.error || 'ai-proxy no respondió');
     }
-  } catch (proxyErr) {
-    console.warn("Template AI Proxy invoke failed, falling back to direct fetch:", proxyErr.message);
-  }
-
-  // 2. Fallback a llamada directa si ai-proxy falló
-  if (!raw) {
-    const GROQ_BASE_URL = 'https://api.groq.com/openai/v1/chat/completions';
-    const key = import.meta.env.VITE_GROQ_API_KEY || import.meta.env['VITE_GROQ_API_' + 'KEY'];
-    if (!key) throw new Error('No Groq API Key configurada.');
-
-    const res = await fetch(GROQ_BASE_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + key,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: MODEL_VISION,
-        messages: messagesPayload,
-        temperature: 0.1,
-        max_tokens: 8192,
-        response_format: { type: "json_object" }
-      }),
-    });
-
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error?.message || `Groq HTTP ${res.status}`);
-    }
-
-    const data = await res.json();
     raw = data.choices?.[0]?.message?.content?.trim() || '[]';
+  } catch (proxyErr) {
+    throw new Error(proxyErr.message || 'No se pudo analizar la plantilla con IA');
   }
 
   try {
@@ -452,7 +525,14 @@ REGLAS:
     }
       
     const parsed = JSON.parse(jsonString);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    return list.map((item, index) => normalizeMapping({
+      ...item,
+      page: 0,
+      type: 'text',
+      fieldId: item.fieldId,
+      kommoFieldId: item.fieldId,
+    }, index));
   } catch {
     console.warn('[templateService] AI parse error. Raw:', raw);
     return [];
@@ -464,19 +544,34 @@ REGLAS:
 // ──────────────────────────────────────────────
 export async function getFilledPdfBlob(templateUrl, mappings, clientData, overrides = {}, signatures = []) {
   try {
-    let templateBytes = await fetchTemplateBytes(templateUrl);
-    if (!isPdfBuffer(templateBytes)) {
-      templateBytes = await wrapImageBytesAsPdf(templateBytes);
+    const templateBytes = await fetchTemplateBytes(templateUrl);
+    return await fillPdfBytes(templateBytes, mappings, clientData, overrides, signatures);
+  } catch (err) {
+    console.error('[templateService] getFilledPdfBlob error:', err);
+    throw err;
+  }
+}
+
+export async function fillPdfBytes(templateBytes, mappings, clientData, overrides = {}, signatures = []) {
+  try {
+    let bytes = templateBytes;
+    if (!isPdfBuffer(bytes)) {
+      bytes = await wrapImageBytesAsPdf(bytes);
     }
-    const pdfDoc = await PDFDocument.load(templateBytes, { ignoreEncryption: true });
+    const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
     
     // Explicitly embed a standard font to avoid silent crashes with special chars
     const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const timesFont = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+    const courierFont = await pdfDoc.embedFont(StandardFonts.Courier);
+    const fontsByName = {
+      Helvetica: helveticaFont,
+      TimesRoman: timesFont,
+      Courier: courierFont,
+    };
     
     const form = pdfDoc.getForm();
     const pages = pdfDoc.getPages();
-    const firstPage = pages[0];
-    const { width, height } = firstPage.getSize();
 
     // Filtrar mapeos puramente de coordenadas si el mismo dato (kommoFieldId) 
     // ya está siendo mapeado por un campo AcroForm interactivo.
@@ -499,24 +594,33 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
       return true;
     });
 
-    for (const mapping of filteredMappings) {
+    for (let mappingIndex = 0; mappingIndex < filteredMappings.length; mappingIndex += 1) {
+      const mapping = normalizeMapping(filteredMappings[mappingIndex], mappingIndex);
       let value = '';
-      if (mapping.isCustomText) {
-        value = mapping.fieldLabel || mapping.customValue || '';
+      if (mapping.isCustomText || mapping.type === 'static') {
+        value = mapping.customValue || mapping.fieldLabel || '';
       } else {
         const kommoId = mapping.kommoFieldId || mapping.fieldId;
         value = getClientFieldValue(clientData, kommoId);
       }
       
       // Override con valores editados en la vista previa
-      if (overrides[mapping.pdfFieldName || mapping.fieldId] !== undefined) {
-        value = overrides[mapping.pdfFieldName || mapping.fieldId];
+      const overrideKeys = [
+        mappingOverrideKey(mapping, mappingIndex),
+        mapping.pdfFieldName,
+        mapping.fieldId,
+      ].filter(Boolean);
+      for (const key of overrideKeys) {
+        if (overrides[key] !== undefined) {
+          value = overrides[key];
+          break;
+        }
       }
 
       // Remover caracteres no compatibles con WinAnsi para TODO tipo de PDF
       const safeValue = String(value).replace(/[^\x20-\x7E\xA0-\xFF]/g, '').trim();
 
-      if (!safeValue) continue;
+      if (!safeValue && mapping.type !== 'checkbox') continue;
 
       // Intentar llenar como campo AcroForm interactivo si tiene pdfFieldName
       let fieldSet = false;
@@ -536,7 +640,7 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
                 console.warn(`No se pudo seleccionar ${safeValue} en el campo ${mapping.pdfFieldName}`);
               }
             } else if (typeof field.check === 'function') {
-              if (safeValue && safeValue.toLowerCase() !== 'false' && safeValue !== '0') {
+              if (isCheckboxChecked(safeValue)) {
                 field.check();
               }
             }
@@ -547,20 +651,66 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
         }
       }
 
-      // Si no se pudo llenar como campo interactivo (ej. es un PDF plano o el campo no existe), 
-      // y tenemos coordenadas de IA, dibujamos el texto
+      // PDF plano: dibujar el dato en la página y recuadro colocados en el diseñador
       if (!fieldSet && mapping.x !== undefined && mapping.y !== undefined) {
         try {
-          const posX = mapping.x * width;
-          const posY = height - (mapping.y * height) - 10; // Ajuste por la altura del texto
+          const pageIndex = Math.min(Math.max(0, mapping.page || 0), pages.length - 1);
+          const page = pages[pageIndex];
+          const { width, height } = page.getSize();
+          const boxX = mapping.x * width;
+          const boxW = Math.max(6, (mapping.width || 0.28) * width);
+          const boxH = Math.max(6, (mapping.height || 0.028) * height);
+          const boxBottom = height - (mapping.y * height) - boxH;
+          const colorRgb = hexToRgb01(mapping.color);
+          const color = rgb(colorRgb.r, colorRgb.g, colorRgb.b);
+          const font = fontsByName[mapping.fontFamily] || helveticaFont;
 
-          firstPage.drawText(safeValue, {
-            x: posX,
-            y: posY,
-            size: 11,
-            font: helveticaFont,
-            color: rgb(0.1, 0.1, 0.1),
-          });
+          if (mapping.type === 'checkbox') {
+            if (isCheckboxChecked(safeValue)) {
+              const padX = boxW * 0.18;
+              const padY = boxH * 0.18;
+              page.drawLine({
+                start: { x: boxX + padX, y: boxBottom + boxH * 0.48 },
+                end: { x: boxX + boxW * 0.42, y: boxBottom + padY },
+                thickness: Math.max(1, boxH * 0.08),
+                color,
+              });
+              page.drawLine({
+                start: { x: boxX + boxW * 0.42, y: boxBottom + padY },
+                end: { x: boxX + boxW - padX, y: boxBottom + boxH - padY },
+                thickness: Math.max(1, boxH * 0.08),
+                color,
+              });
+            }
+          } else if (safeValue) {
+            const maxWidth = Math.max(4, boxW - 3);
+            let fontSize = mapping.fontSize || 11;
+            const measure = (text, size) => font.widthOfTextAtSize(text, size);
+            const lines = mapping.multiline
+              ? wrapTextLines(safeValue, maxWidth, (text) => measure(text, fontSize))
+              : [safeValue];
+            if (!mapping.multiline) {
+              fontSize = shrinkFontSizeToFit(safeValue, maxWidth, fontSize, measure);
+            }
+            const lineHeight = fontSize * 1.15;
+            const maxLines = Math.max(1, Math.floor(boxH / lineHeight));
+            const visibleLines = lines.slice(0, mapping.multiline ? maxLines : 1);
+
+            visibleLines.forEach((line, lineIdx) => {
+              const textWidth = font.widthOfTextAtSize(line, fontSize);
+              let drawX = boxX + 1.5;
+              if (mapping.align === 'center') drawX = boxX + Math.max(0, (boxW - textWidth) / 2);
+              if (mapping.align === 'right') drawX = boxX + Math.max(0, boxW - textWidth - 1.5);
+              const drawY = height - (mapping.y * height) - fontSize - (lineIdx * lineHeight) - 1;
+              page.drawText(line, {
+                x: drawX,
+                y: Math.max(2, drawY),
+                size: fontSize,
+                font,
+                color,
+              });
+            });
+          }
         } catch (err) {
           console.warn(`[templateService] Error dibujando campo plano ${mapping.fieldId}`, err);
         }
@@ -595,7 +745,7 @@ export async function getFilledPdfBlob(templateUrl, mappings, clientData, overri
 
     return new Blob([pdfBytes], { type: 'application/pdf' });
   } catch (err) {
-    console.error('[templateService] getFilledPdfBlob error:', err);
+    console.error('[templateService] fillPdfBytes error:', err);
     throw err;
   }
 }
@@ -707,6 +857,55 @@ export async function getPDFFormFields(templateUrl) {
     });
   } catch (err) {
     console.error('[templateService] getPDFFormFields error:', err);
+    return [];
+  }
+}
+
+export async function getPdfFormFieldLayouts(templateUrl) {
+  try {
+    let templateBytes = await fetchTemplateBytes(templateUrl);
+    if (!isPdfBuffer(templateBytes)) {
+      templateBytes = await wrapImageBytesAsPdf(templateBytes);
+    }
+    const pdfDoc = await PDFDocument.load(templateBytes, { ignoreEncryption: true });
+    const form = pdfDoc.getForm();
+    const pages = pdfDoc.getPages();
+    const layouts = [];
+
+    for (const field of form.getFields()) {
+      const widgets = field.acroField.getWidgets();
+      const rawName = field.getName();
+      const cleanName = rawName.split('\0').join('');
+      widgets.forEach((widget, widgetIndex) => {
+        try {
+          const rect = widget.getRectangle();
+          let pageIndex = 0;
+          const pageRef = typeof widget.P === 'function' ? widget.P() : null;
+          if (pageRef) {
+            const found = pages.findIndex((p) => p.ref === pageRef);
+            if (found >= 0) pageIndex = found;
+          }
+          const page = pages[pageIndex] || pages[0];
+          const { width, height } = page.getSize();
+          layouts.push({
+            pdfFieldName: rawName,
+            displayName: cleanName,
+            type: field.constructor.name?.toLowerCase().includes('check') ? 'checkbox' : 'text',
+            page: pageIndex,
+            x: rect.x / width,
+            y: (height - rect.y - rect.height) / height,
+            width: rect.width / width,
+            height: rect.height / height,
+            fieldLabel: cleanName || `Campo ${widgetIndex + 1}`,
+          });
+        } catch (widgetErr) {
+          console.warn('[templateService] No se pudo leer la posición de un campo AcroForm', widgetErr);
+        }
+      });
+    }
+    return layouts;
+  } catch (err) {
+    console.error('[templateService] getPdfFormFieldLayouts error:', err);
     return [];
   }
 }
@@ -1097,7 +1296,7 @@ export async function printDocumentBlob(blob, title = 'documento') {
 }
 
 // ──────────────────────────────────────────────
-// 6. Generar Documento (.docx) — carga diferida de librerías Word
+// 6. Generar Documento Word/Google Docs como PDF — carga diferida de librerías Word
 // ──────────────────────────────────────────────
 export async function getDocxFields(templateUrl) {
   try {
@@ -1106,10 +1305,13 @@ export async function getDocxFields(templateUrl) {
       import('docxtemplater'),
     ]);
     const templateBytes = await fetchTemplateBytes(templateUrl);
-    const zip = new PizZip(templateBytes);
+    const zip = prepareDocxZip(PizZip, templateBytes);
+    const textFromXml = extractDocxPlainText(zip);
+    const delimiters = detectDocxDelimiters(textFromXml);
     const doc = new Docxtemplater(zip, {
       paragraphLoop: true,
       linebreaks: true,
+      delimiters,
     });
     
     // Extraer texto completo del documento
@@ -1120,12 +1322,7 @@ export async function getDocxFields(templateUrl) {
     
     // Fallback: si docxtemplater falla o no encuentra texto, extraemos directo de los XML
     if (!text || text.trim() === '') {
-      const xmlFiles = Object.keys(zip.files).filter(name => name.endsWith('.xml') && name.startsWith('word/'));
-      for (const fileName of xmlFiles) {
-        const content = zip.file(fileName).asText();
-        // Extraer todo lo que esté entre > y < (el texto real de los nodos)
-        text += content.replace(/<[^>]+>/g, '');
-      }
+      text = textFromXml;
     }
 
     // Limpiar caracteres invisibles (zero-width spaces) que Google Docs o Word suelen meter
@@ -1177,10 +1374,12 @@ export async function generateFilledDocx(templateUrl, clientData, templateName, 
       import('file-saver'),
       fetchTemplateBytes(templateUrl),
     ]);
-    const zip = new PizZip(templateBytes);
+    const zip = prepareDocxZip(PizZip, templateBytes);
+    const delimiters = detectDocxDelimiters(extractDocxPlainText(zip));
     const doc = new Docxtemplater(zip, {
       paragraphLoop: true,
       linebreaks: true,
+      delimiters,
     });
 
     const data = {};
@@ -1231,16 +1430,20 @@ export async function generateFilledDocx(templateUrl, clientData, templateName, 
 
     doc.render(data);
 
-    const out = doc.getZip().generate({
+    const filledDocx = doc.getZip().generate({
       type: 'blob',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     });
 
-    const filename = `${templateName.replace(/\.[^/.]+$/, "")}_${clientData.nombre || 'documento'}.docx`;
-    saveAs(out, filename);
+    const { convertDocxBlobToPdfBlob } = await import('../utils/docxToPdf');
+    const convertedPdf = await convertDocxBlobToPdfBlob(filledDocx);
+    const pdfBlob = convertedPdf.type === 'application/pdf'
+      ? convertedPdf
+      : new Blob([convertedPdf], { type: 'application/pdf' });
+    const filename = `${templateName.replace(/\.[^/.]+$/, "")}_${clientData.nombre || 'documento'}.pdf`;
+    saveAs(pdfBlob, filename);
 
-    // Guardar en documentos del cliente
-    await uploadGeneratedDocumentToClient(out, filename, clientData);
+    await uploadGeneratedDocumentToClient(pdfBlob, filename, clientData);
 
     return { error: null };
   } catch (err) {

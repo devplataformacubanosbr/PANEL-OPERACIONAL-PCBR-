@@ -13,7 +13,7 @@ import {
 import { getEntradas } from '../services/tramitesService';
 import { getDocuments } from '../services/storageService';
 import { getFormulariosByClient } from '../services/formulariosService';
-import { findDuplicateContacts } from '../utils/contactUtils';
+import { findDuplicateContacts, findSharedPhoneFamilyContacts } from '../utils/contactUtils';
 
 const STALE_DYNAMIC = 2  * 60 * 1000; // 2 min  — datos que cambian frecuente (documentos, entradas)
 const STALE_CLIENT  = 5  * 60 * 1000; // 5 min  — datos del cliente
@@ -68,8 +68,16 @@ const useClientData = (clientId) => {
 
   // ── Contactos duplicados (depende de que el cliente esté cargado) ──────────
   const duplicateContactsQuery = useQuery({
-    queryKey: ['duplicateContacts', clientQuery.data?.telefono, clientId],
-    queryFn: () => findDuplicateContacts(clientQuery.data.telefono, clientId),
+    queryKey: ['duplicateContacts', clientQuery.data?.telefono, clientQuery.data?.cpf, clientQuery.data?.nombre, clientId],
+    queryFn: () => findDuplicateContacts(clientQuery.data.telefono, clientId, clientQuery.data.cpf, clientQuery.data.nombre),
+    enabled: !!(clientQuery.data?.telefono || clientQuery.data?.cpf),
+    staleTime: STALE_CLIENT,
+    gcTime: STALE_CLIENT * 2,
+  });
+
+  const sharedPhoneFamilyQuery = useQuery({
+    queryKey: ['sharedPhoneFamily', clientQuery.data?.telefono, clientQuery.data?.nombre, clientQuery.data?.cpf, clientId],
+    queryFn: () => findSharedPhoneFamilyContacts(clientQuery.data.telefono, clientId, clientQuery.data.cpf, clientQuery.data.nombre),
     enabled: !!clientQuery.data?.telefono,
     staleTime: STALE_CLIENT,
     gcTime: STALE_CLIENT * 2,
@@ -99,12 +107,9 @@ const useClientData = (clientId) => {
     entradasQuery.isLoading ||
     formulariosQuery.isLoading;
 
-  const isError =
-    clientQuery.isError ||
-    relationsQuery.isError ||
-    documentsQuery.isError ||
-    entradasQuery.isError ||
-    formulariosQuery.isError;
+  // Solo un fallo al cargar la ficha bloquea la vista. Si documentos, trámites
+  // o relaciones fallan, se muestra la ficha igual con listas vacías.
+  const isError = clientQuery.isError;
 
   const error =
     clientQuery.error ||
@@ -112,7 +117,8 @@ const useClientData = (clientId) => {
     documentsQuery.error ||
     entradasQuery.error ||
     formulariosQuery.error ||
-    duplicateContactsQuery.error;
+    duplicateContactsQuery.error ||
+    sharedPhoneFamilyQuery.error;
 
   return {
     // Datos
@@ -122,6 +128,7 @@ const useClientData = (clientId) => {
     entradas: entradasQuery.data ?? [],
     formularios: formulariosQuery.data ?? [],
     duplicateContacts: duplicateContactsQuery.data ?? [],
+    sharedPhoneFamilyContacts: sharedPhoneFamilyQuery.data ?? [],
     customFieldsConfig: customFieldsConfigQuery.data ?? [],
 
     // Estado

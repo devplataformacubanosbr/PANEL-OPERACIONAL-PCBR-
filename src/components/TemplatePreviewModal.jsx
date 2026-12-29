@@ -964,7 +964,7 @@ export default function TemplatePreviewModal({ template, client, onClose, onGene
                     defaultValue = getClientValue(client, mapping.kommoFieldId || mapping.fieldId);
                   }
 
-                  const fieldKey = mapping.pdfFieldName || mapping.fieldId || `field_${idx}`;
+                  const fieldKey = mapping.id || mapping.pdfFieldName || mapping.fieldId || `field_${idx}`;
                   const currentValue = editableValues[fieldKey] !== undefined
                     ? editableValues[fieldKey]
                     : defaultValue;

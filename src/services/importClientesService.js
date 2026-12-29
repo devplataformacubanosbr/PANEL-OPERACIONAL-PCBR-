@@ -8,6 +8,8 @@
  */
 import { supabase } from '../supabaseClient';
 import { extractFunctionErrorMessage } from '../utils/errorHandler';
+import { findBlockingDuplicate } from './clientesService';
+import { arePhonesEquivalent, cleanCpfDigits, comparePersonNames, isPlaceholderName } from '../utils/personMatcher';
 
 // Campos fijos de `clientes` (fuente de verdad: NewClientWizard / StepPersonalData /
 // StepDocumentsAddress, más confiables que las migraciones del repo).
@@ -174,12 +176,47 @@ export const getRowWarnings = (row) => {
 
 const CHUNK_SIZE = 300;
 
+const sameImportPerson = (a, b) => {
+  const cpfA = cleanCpfDigits(a?.cpf);
+  const cpfB = cleanCpfDigits(b?.cpf);
+  if (cpfA && cpfA.length === 11 && cpfA === cpfB) return true;
+  const emailA = String(a?.email || '').trim().toLowerCase();
+  const emailB = String(b?.email || '').trim().toLowerCase();
+  if (emailA && emailA === emailB) return true;
+  if (a?.telefono && b?.telefono && arePhonesEquivalent(a.telefono, b.telefono)) {
+    if (isPlaceholderName(a.nombre) || isPlaceholderName(b.nombre)) return true;
+    return comparePersonNames(a.nombre, b.nombre, { allowSingleTokenPartial: true }).same;
+  }
+  return false;
+};
+
 export const bulkCreateClientes = async (rows) => {
   let insertedCount = 0;
+  let skippedCount = 0;
   const failedRows = [];
+  const accepted = [];
 
-  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-    const chunk = rows.slice(i, i + CHUNK_SIZE);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (accepted.some((prev) => sameImportPerson(prev, row))) {
+      skippedCount += 1;
+      continue;
+    }
+    try {
+      const existing = await findBlockingDuplicate(row);
+      if (existing) {
+        skippedCount += 1;
+        continue;
+      }
+    } catch (lookupError) {
+      failedRows.push({ rowIndex: i, data: row, message: lookupError.message || 'No se pudo comprobar si el cliente ya existe' });
+      continue;
+    }
+    accepted.push(row);
+  }
+
+  for (let i = 0; i < accepted.length; i += CHUNK_SIZE) {
+    const chunk = accepted.slice(i, i + CHUNK_SIZE);
     const { data, error } = await supabase.from('clientes').insert(chunk).select('id');
 
     if (!error) {
@@ -191,16 +228,26 @@ export const bulkCreateClientes = async (rows) => {
     // fila para poder decirle al usuario exactamente cuáles filas fallaron
     // y por qué, en vez de perder 300 filas buenas por 1 dato mal formado.
     for (let j = 0; j < chunk.length; j++) {
+      try {
+        const existing = await findBlockingDuplicate(chunk[j]);
+        if (existing) {
+          skippedCount += 1;
+          continue;
+        }
+      } catch (lookupError) {
+        failedRows.push({ rowIndex: i + j, data: chunk[j], message: lookupError.message || 'No se pudo comprobar si el cliente ya existe' });
+        continue;
+      }
       const { error: rowError } = await supabase.from('clientes').insert([chunk[j]]);
       if (rowError) {
-        failedRows.push({ rowIndex: i + j, data: rows[i + j], message: rowError.message });
+        failedRows.push({ rowIndex: i + j, data: chunk[j], message: rowError.message });
       } else {
         insertedCount += 1;
       }
     }
   }
 
-  return { insertedCount, failedRows };
+  return { insertedCount, skippedCount, failedRows };
 };
 
 export const fetchGoogleSheetCsv = async (url) => {

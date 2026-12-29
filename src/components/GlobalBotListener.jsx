@@ -3,6 +3,8 @@ import { supabase } from '../supabaseClient';
 import { analyzeMessageUrgency, chat } from '../services/aiService';
 import { getConfiguracionBot } from '../services/botService';
 import { useOrganization } from '../context/OrganizationContext';
+import { arePhonesEquivalent } from '../utils/personMatcher';
+import { buildPhoneIlikeFilter } from '../utils/postgrestFilters';
 
 const DEFAULT_CONFIG = {
   bot_activo: false,
@@ -49,16 +51,24 @@ export const GlobalBotListener = () => {
   const processedMessageIds = useRef(new Set());
   const timeouts = useRef({});
   const lastAutoReplyTimestamp = useRef({});
+  const latestMessageByClient = useRef({});
   const configRef = useRef(DEFAULT_CONFIG);
 
-  // Mantener la configuración del bot al día (se recarga si cambia de organización
-  // o si el usuario la actualiza desde Configuración > WhatsApp & Bot y recarga la app).
+  // Recargar configuración del bot al montar y cada minuto, para que los
+  // cambios de Configuración > WhatsApp & Bot apliquen sin recargar la app.
   useEffect(() => {
     let active = true;
-    getConfiguracionBot()
-      .then((data) => { if (active && data) configRef.current = { ...DEFAULT_CONFIG, ...data }; })
-      .catch((err) => console.error('[GlobalBotListener] Error loading configuracion_bot:', err));
-    return () => { active = false; };
+    const loadConfig = () => {
+      getConfiguracionBot()
+        .then((data) => { if (active && data) configRef.current = { ...DEFAULT_CONFIG, ...data }; })
+        .catch((err) => console.error('[GlobalBotListener] Error loading configuracion_bot:', err));
+    };
+    loadConfig();
+    const intervalId = setInterval(loadConfig, 60_000);
+    return () => {
+      active = false;
+      clearInterval(intervalId);
+    };
   }, []);
 
   useEffect(() => {
@@ -81,14 +91,17 @@ export const GlobalBotListener = () => {
         const cliId = newMessage.cliente_id || newMessage.telefono;
         if (!cliId) return;
 
+        latestMessageByClient.current[cliId] = newMessage;
+
         // Cancelar el timeout anterior si el cliente envía varios mensajes rápido
         if (timeouts.current[cliId]) {
           clearTimeout(timeouts.current[cliId]);
         }
 
-        // Debounce: Esperar 2 segundos después del último mensaje para procesar
+        // Debounce: esperar 2 segundos después del último mensaje para procesar
         timeouts.current[cliId] = setTimeout(async () => {
           const config = configRef.current;
+          const latestMessage = latestMessageByClient.current[cliId] || newMessage;
           try {
             // Verificar si ya enviamos auto-respuesta recientemente (cooldown configurable)
             const cooldownMs = (config.cooldown_respuesta_segundos ?? DEFAULT_CONFIG.cooldown_respuesta_segundos) * 1000;
@@ -100,30 +113,40 @@ export const GlobalBotListener = () => {
             // 1. Analizar urgencia con IA
             let isUrgent = false;
           let summary = null;
-          if (newMessage.texto) {
-            const urgencyResult = await analyzeMessageUrgency(newMessage.texto);
+          if (latestMessage.texto) {
+            const urgencyResult = await analyzeMessageUrgency(latestMessage.texto);
             isUrgent = urgencyResult.isUrgent;
             summary = urgencyResult.summary;
           }
 
           // 2. Obtener los datos del cliente para ver si bot_activo es true
-          let query = supabase.from('clientes').select('id, nombre, bot_activo, telefono, id_kommo');
+          let cliente = null;
+          let cliError = null;
 
-          if (newMessage.cliente_id) {
-            if (newMessage.cliente_id > 1000000) {
-              query = query.eq('id_kommo', newMessage.cliente_id);
+          if (latestMessage.cliente_id) {
+            let query = supabase.from('clientes').select('id, nombre, bot_activo, telefono, id_kommo, estado_cliente, tramite, nacionalidad');
+            if (latestMessage.cliente_id > 1000000) {
+              query = query.eq('id_kommo', latestMessage.cliente_id);
             } else {
-              query = query.eq('id', newMessage.cliente_id);
+              query = query.eq('id', latestMessage.cliente_id);
             }
-          } else if (newMessage.telefono) {
-            const cleanPhone = newMessage.telefono.replace(/\D/g, '');
-            query = query.ilike('telefono', `%${cleanPhone}%`);
+            const result = await query.limit(1);
+            cliError = result.error;
+            cliente = result.data && result.data.length > 0 ? result.data[0] : null;
+          } else if (latestMessage.telefono) {
+            const phoneFilter = buildPhoneIlikeFilter(latestMessage.telefono);
+            if (!phoneFilter) return;
+            const result = await supabase
+              .from('clientes')
+              .select('id, nombre, bot_activo, telefono, id_kommo, estado_cliente, tramite, nacionalidad')
+              .or(phoneFilter)
+              .order('id', { ascending: true })
+              .limit(20);
+            cliError = result.error;
+            cliente = (result.data || []).find(c => arePhonesEquivalent(c.telefono, latestMessage.telefono)) || null;
           } else {
             return;
           }
-
-          const { data: clientesArr, error: cliError } = await query.limit(1);
-          const cliente = clientesArr && clientesArr.length > 0 ? clientesArr[0] : null;
 
           if (cliError || !cliente) return;
 
@@ -178,8 +201,9 @@ export const GlobalBotListener = () => {
           }
 
           // 4. Acciones automáticas (Bot o Mega Alerta)
-          if (isSpamming && !cliente.bot_activo) {
-            // El bot no está activo, pero el cliente hizo spam -> MEGA ALERTA AL CHAT
+          const canAutoReply = Boolean(config.bot_activo && cliente.bot_activo);
+          if (isSpamming && !canAutoReply) {
+            // Sin auto-respuesta (bot global o de ficha apagado) y el cliente hizo spam -> MEGA ALERTA
             console.log(`[GlobalBotListener] Mega Alerta activada para ${cliente.nombre}`);
             try {
               const recentTexts = historial
@@ -213,8 +237,8 @@ Haz un resumen MUY BREVE de 1 o 2 oraciones de lo que el cliente quiere para ale
             } catch (e) {
               console.error('[GlobalBotListener] Error generando mega alerta:', e);
             }
-          } else if (cliente.bot_activo) {
-            // El bot está encendido (Copiloto) -> AUTO RESPONDER AL CLIENTE
+          } else if (canAutoReply) {
+            // El bot global y el del cliente están encendidos -> AUTO RESPONDER
             let autoReplyText;
 
             if (offHours) {
@@ -228,7 +252,23 @@ Haz un resumen MUY BREVE de 1 o 2 oraciones de lo que el cliente quiere para ale
                   role: (m.remitente === 'incoming' || !m.remitente) ? 'user' : 'assistant',
                   content: m.texto,
                 })).filter(m => m.content);
-                const aiReply = await chat([{ role: 'system', content: config.prompt_ai }, ...mensajesFormateados], 0.7);
+                const [{ data: tramites }, { data: docs }] = await Promise.all([
+                  supabase.from('entradas').select('servicio, estado_tramite').eq('id_cliente', cliente.id).limit(6),
+                  supabase.from('documentos_operacionales').select('tipo_documento, estado, nombre_archivo').eq('id_cliente', cliente.id).order('creado_en', { ascending: false }).limit(6),
+                ]);
+                const contextoCliente = [
+                  `Cliente: ${cliente.nombre || 'sin nombre'} (#${cliente.id})`,
+                  `Estado de ficha: ${cliente.estado_cliente || 'no informado'}`,
+                  `Trámite principal: ${cliente.tramite || 'no informado'}`,
+                  `Nacionalidad: ${cliente.nacionalidad || 'no informada'}`,
+                  `Trámites: ${(tramites || []).map((t) => `${t.servicio || 'servicio'} (${t.estado_tramite || 'sin estado'})`).join('; ') || 'ninguno'}`,
+                  `Documentos recientes: ${(docs || []).map((d) => `${d.tipo_documento || d.nombre_archivo || 'documento'} [${d.estado || 'sin estado'}]`).join('; ') || 'ninguno'}`,
+                  'Reglas: no inventes estados, plazos, valores ni documentos. Si no está en este contexto, di que el equipo lo confirma. No pidas ni envíes claves del portal. Responde breve, en el idioma del cliente.',
+                ].join('\n');
+                const aiReply = await chat([
+                  { role: 'system', content: `${config.prompt_ai}\n\nCONTEXTO OPERATIVO DEL CLIENTE:\n${contextoCliente}` },
+                  ...mensajesFormateados,
+                ], 0.4);
                 autoReplyText = (aiReply && aiReply.trim()) || fillTemplate(config.template_respuesta || DEFAULT_CONFIG.template_respuesta, { nombre: cliente.nombre, org: orgNameRef.current });
               } catch (aiErr) {
                 console.error('[GlobalBotListener] Error generando respuesta con IA, uso plantilla:', aiErr);
@@ -255,7 +295,7 @@ Haz un resumen MUY BREVE de 1 o 2 oraciones de lo que el cliente quiere para ale
         } catch (err) {
           console.error('[GlobalBotListener] Error:', err);
         }
-        }, 1500); // 1.5 seconds debounce
+        }, 2000);
       })
       .subscribe();
 
@@ -264,5 +304,5 @@ Haz un resumen MUY BREVE de 1 o 2 oraciones de lo que el cliente quiere para ale
     };
   }, []);
 
-  return null; // Componente invisible
+  return null;
 };

@@ -1,10 +1,11 @@
 import React, { useRef, useState } from 'react';
-import { FileText, Loader2, UploadCloud, X, ChevronDown, ChevronUp, Layers, CheckSquare, Square, CheckCircle2, Circle, Wand2, Archive, RotateCcw, PenTool } from 'lucide-react';
+import { FileText, Loader2, UploadCloud, X, ChevronDown, ChevronUp, Layers, CheckSquare, Square, CheckCircle2, Circle, Wand2, Archive, RotateCcw, PenTool, Download } from 'lucide-react';
 import { SignedImage } from './SignedImage';
 import EmptyState from './ui/EmptyState';
 import PreUploadDocumentModal from './PreUploadDocumentModal';
 import DocumentMergerModal from './DocumentMergerModal';
 import { supabase } from '../supabaseClient';
+import { downloadDocumentFile, getSignedUrl } from '../services/storageService';
 import toast from 'react-hot-toast';
 
 const ClientDocuments = ({
@@ -31,19 +32,43 @@ const ClientDocuments = ({
   onRefresh
 }) => {
   const [isSectionExpanded, setIsSectionExpanded] = useState(defaultExpanded);
+  const hadVisibleDocsRef = React.useRef(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedDocs, setSelectedDocs] = useState([]);
   const [showMergerModal, setShowMergerModal] = useState(false);
   const [resolvedUrls, setResolvedUrls] = useState({});
+  const [downloadingId, setDownloadingId] = useState(null);
   const [showDiscarded, setShowDiscarded] = useState(false);
   const inputRef = useRef(null);
 
   const visibleDocs = documentos.filter(d => d.estado !== 'rechazado');
   const discardedDocs = documentos.filter(d => d.estado === 'rechazado');
 
+  React.useEffect(() => {
+    if (visibleDocs.length > 0 && !hadVisibleDocsRef.current) {
+      setIsSectionExpanded(true);
+    }
+    hadVisibleDocsRef.current = visibleDocs.length > 0;
+  }, [visibleDocs.length]);
+
+  const handleDirectDownload = async (doc) => {
+    setDownloadingId(doc.id);
+    try {
+      await downloadDocumentFile(doc);
+    } catch (err) {
+      console.error('Error descargando documento:', err);
+      toast.error('No se pudo descargar el documento: ' + (err.message || 'Error'));
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
   const restoreDocument = async (doc) => {
     try {
-      const { error } = await supabase.from('documentos_operacionales').update({ estado: 'pendiente', motivo_rechazo: null }).eq('id', doc.id);
+      const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
+      const { error } = isPendiente
+        ? await supabase.from('documentos_pendientes').update({ verificado: false }).eq('id', doc.id)
+        : await supabase.from('documentos_operacionales').update({ estado: 'pendiente', motivo_rechazo: null }).eq('id', doc.id);
       if (error) throw error;
       toast.success('Documento restaurado');
       if (onRefresh) onRefresh();
@@ -56,21 +81,21 @@ const ClientDocuments = ({
   React.useEffect(() => {
     let active = true;
     const fetchUrls = async () => {
-      const urls = {};
-      const { getSignedUrl } = await import('../services/storageService');
-      for (const doc of documentos) {
-        if (!doc.url_archivo) continue;
-        if (doc.url_archivo.startsWith('http')) {
-          urls[doc.id] = doc.url_archivo;
-        } else {
+      const entries = await Promise.all(
+        documentos.map(async (doc) => {
+          if (!doc.url_archivo) return null;
+          if (doc.url_archivo.startsWith('http')) return [doc.id, doc.url_archivo];
           try {
-            urls[doc.id] = await getSignedUrl(doc.url_archivo);
+            const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
+            const url = await getSignedUrl(doc.url_archivo, 3600, isPendiente ? 'whatsapp_media' : 'documentos_operacionales');
+            return [doc.id, url];
           } catch (e) {
             console.error('Error fetching signed url for drag:', e);
+            return null;
           }
-        }
-      }
-      if (active) setResolvedUrls(urls);
+        })
+      );
+      if (active) setResolvedUrls(Object.fromEntries(entries.filter(Boolean)));
     };
     fetchUrls();
     return () => { active = false; };
@@ -258,14 +283,16 @@ const ClientDocuments = ({
                   background: selected ? 'var(--brand-primary-light)' : 'var(--surface-elevated)',
                   border: `1px solid ${verified ? 'var(--color-success)' : 'var(--border-default)'}`,
                   borderRadius: 'var(--radius-md)',
-                  cursor: selectionMode && isValidForMerge(doc) ? 'pointer' : 'grab',
+                  cursor: 'pointer',
                   opacity: selected || (selectionMode && !isValidForMerge(doc)) ? 0.6 : 1,
                   position: 'relative'
                 }}
                 onClick={() => {
                   if (selectionMode && isValidForMerge(doc)) {
                     toggleSelection(doc);
+                    return;
                   }
+                  setViewingDocument(doc);
                 }}
               >
                 {/* Selection Checkbox */}
@@ -287,7 +314,8 @@ const ClientDocuments = ({
                       <>
                         <SignedImage 
                           path={doc.url_archivo} 
-                          alt={doc.nombre_archivo} 
+                          alt={doc.nombre_archivo}
+                          bucket={typeof doc.id === 'string' && doc.id.includes('-') ? 'whatsapp_media' : 'documentos_operacionales'}
                           loading="lazy" 
                           style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
                           onError={(e) => {
@@ -364,11 +392,25 @@ const ClientDocuments = ({
                     )}
                   </div>
                   <span style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)' }}>
-                    {doc.creado_en ? new Date(doc.creado_en).toLocaleDateString() : '—'} • {doc.tamano ? (doc.tamano / 1024).toFixed(0) + ' KB' : '—'}
+                    {doc.tipo_documento || 'DOCUMENTO'} • {doc.creado_en ? new Date(doc.creado_en).toLocaleDateString() : '—'} • {(doc.tamaño_bytes || doc.tamano) ? ((doc.tamaño_bytes || doc.tamano) / 1024).toFixed(0) + ' KB' : '—'}
                   </span>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                  {doc.url_archivo && (
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); handleDirectDownload(doc); }}
+                      disabled={downloadingId === doc.id}
+                      style={{
+                        width: 24, height: 24, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        background: 'transparent', color: 'var(--color-text-secondary)', border: 'none', cursor: downloadingId === doc.id ? 'wait' : 'pointer'
+                      }}
+                      title="Descargar documento"
+                    >
+                      {downloadingId === doc.id ? <Loader2 size={14} className="animate-spin" /> : <Download size={15} />}
+                    </button>
+                  )}
                   {onOpenSignatureModal && doc.tipo_documento !== 'FIRMA_DIGITAL' && (
                     <button
                       type="button"

@@ -52,7 +52,7 @@ export default function AgentCommandCenterView({ onNavigateToClient }) {
   // Filtrado de resultados ricos
   const filteredHistory = richHistory.filter(item => {
     if (filterType === 'docs' && item.task !== 'document_organized') return false;
-    if (filterType === 'signatures' && !item.signatureBase64) return false;
+    if (filterType === 'signatures' && !item.signatureBase64 && !item.signatureExtracted) return false;
     if (filterType === 'families' && !item.moved) return false;
     if (filterType === 'chats' && item.task !== 'chat_harvested') return false;
     if (filterType === 'exceptions' && item.action !== 'flagged_blurry' && item.action !== 'flagged_error' && !item.error) return false;
@@ -644,7 +644,7 @@ function RichResultCard({ item, onOpenClient }) {
           )}
 
           {/* VISTA PREVIA DE FIRMA EXTRAÍDA EN CANETA AZUL */}
-          {item.signatureBase64 && (
+          {(item.signatureBase64 || item.signatureExtracted) && (
             <div className="pt-2 border-t border-white/5 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2">
                 <PenTool size={14} className="text-cyan-400" />
@@ -652,13 +652,17 @@ function RichResultCard({ item, onOpenClient }) {
                   Firma en Caneta Azul Bic Extraída:
                 </span>
               </div>
-              <div className="h-10 bg-white/[0.04] border border-cyan-500/30 rounded px-3 py-1 flex items-center justify-center">
-                <img
-                  src={item.signatureBase64}
-                  alt="Firma digital Caneta Azul"
-                  className="h-full object-contain filter drop-shadow-[0_0_6px_rgba(0,100,255,0.4)]"
-                />
-              </div>
+              {item.signatureBase64 ? (
+                <div className="h-10 bg-white/[0.04] border border-cyan-500/30 rounded px-3 py-1 flex items-center justify-center">
+                  <img
+                    src={item.signatureBase64}
+                    alt="Firma digital Caneta Azul"
+                    className="h-full object-contain filter drop-shadow-[0_0_6px_rgba(0,100,255,0.4)]"
+                  />
+                </div>
+              ) : (
+                <span className="text-[11px] text-slate-400">Guardada en la bóveda del cliente</span>
+              )}
             </div>
           )}
         </div>

@@ -20,7 +20,7 @@ import ReactCrop from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
 import toast from 'react-hot-toast';
 import { supabase } from '../supabaseClient';
-import { getSignedUrl, uploadDocument } from '../services/storageService';
+import { getSignedUrl, uploadDocument, getDocuments, downloadDocumentBlob } from '../services/storageService';
 import { detectSignatureBoundingBox } from '../services/aiService';
 import { convertPdfPageToImageBase64 } from '../services/pdfToImage';
 import {
@@ -71,17 +71,11 @@ export default function SignatureExtractorModal({ client, documents = [], initia
     }
     if (!client?.id) return;
 
-    supabase
-      .from('documentos_operacionales')
-      .select('*')
-      .eq('id_cliente', client.id)
-      .neq('estado', 'descartado')
-      .order('creado_en', { ascending: false })
-      .then(({ data, error: err }) => {
-        if (!err && data) {
-          setDocumentsList(data);
-        }
-      });
+    getDocuments(client.id)
+      .then((docs) => {
+        setDocumentsList((docs || []).filter(d => d.estado !== 'rechazado' && d.estado !== 'descartado'));
+      })
+      .catch(() => {});
   }, [client?.id, documents]);
 
   // ── 2. Seleccionar automáticamente el pasaporte o documento inicial ───────────
@@ -120,7 +114,9 @@ export default function SignatureExtractorModal({ client, documents = [], initia
     setCompletedCrop(null);
 
     try {
-      const url = await getSignedUrl(doc.url_archivo);
+      const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
+      const preferredBucket = isPendiente ? 'whatsapp_media' : 'documentos_operacionales';
+      const url = await getSignedUrl(doc.url_archivo, 3600, preferredBucket);
       if (!url) throw new Error('No se pudo generar la URL segura del documento.');
 
       const isDocPdf = doc.tipo_contenido === 'application/pdf' || 
@@ -130,9 +126,8 @@ export default function SignatureExtractorModal({ client, documents = [], initia
       setIsPdf(isDocPdf);
 
       if (isDocPdf) {
-        // Descargar PDF como ArrayBuffer y renderizar página 1
-        const res = await fetch(url);
-        const buffer = await res.arrayBuffer();
+        const blob = await downloadDocumentBlob(doc);
+        const buffer = await blob.arrayBuffer();
         setPdfArrayBuffer(buffer);
         setPdfPage(1);
 

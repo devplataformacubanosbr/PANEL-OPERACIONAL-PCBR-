@@ -20,10 +20,11 @@
 import React, { useState, useCallback, useMemo, lazy, Suspense } from 'react';
 import { supabase } from '../supabaseClient';
 import toast from 'react-hot-toast';
-import { analyzeDocumentImage, extractClientDataFromChatText } from '../services/aiService';
+import { analyzeIncomingDocument, extractClientDataFromChatText } from '../services/aiService';
 import { applyExtractedDataToClient, createAndLinkRelative, resolvePersonAndApplyData } from '../services/clientExtractionService';
-import { getCliente } from '../services/clientesService';
-import { reassignDocument } from '../services/storageService';
+import { getCliente, updateCliente, insertRelacion } from '../services/clientesService';
+import { reassignDocument, saveDocumentClassification } from '../services/storageService';
+import { buildClassifiedDocumentName, isOcrDumpField } from '../utils/documentExtractionPolicy';
 import useClientAiChat from '../hooks/useClientAiChat';
 import { useOrganization } from '../context/OrganizationContext';
 
@@ -72,6 +73,7 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
     entradas,
     formularios,
     duplicateContacts,
+    sharedPhoneFamilyContacts,
     customFieldsConfig,
     isLoading,
     isError,
@@ -172,8 +174,37 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
   }, [clientId, portalCredentials]);
 
   const fetchClientData = async (_fullReload = false) => {
-    await queryClient.invalidateQueries();
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['client', clientId] }),
+      queryClient.invalidateQueries({ queryKey: ['relations', clientId] }),
+      queryClient.invalidateQueries({ queryKey: ['documents', clientId] }),
+      queryClient.invalidateQueries({ queryKey: ['entradas', clientId] }),
+      queryClient.invalidateQueries({ queryKey: ['formularios', clientId] }),
+      queryClient.invalidateQueries({ queryKey: ['duplicateContacts'] }),
+      queryClient.invalidateQueries({ queryKey: ['customFieldsConfig'] }),
+    ]);
   };
+
+  const handleEstadoClienteChange = useCallback(async (estado) => {
+    try {
+      await updateCliente(clientId, { estado_cliente: estado });
+      queryClient.invalidateQueries({ queryKey: ['client', clientId] });
+      queryClient.invalidateQueries({ queryKey: ['clientesList'] });
+      toast.success('Estado del cliente actualizado');
+    } catch (err) {
+      toast.error('No se pudo actualizar el estado: ' + (err.message || ''));
+    }
+  }, [clientId, queryClient]);
+
+  const handleToggleBot = useCallback(async () => {
+    try {
+      await updateCliente(clientId, { bot_activo: !client?.bot_activo });
+      queryClient.invalidateQueries({ queryKey: ['client', clientId] });
+      toast.success(client?.bot_activo ? 'Bot de WhatsApp desactivado' : 'Bot de WhatsApp activado');
+    } catch (err) {
+      toast.error('No se pudo cambiar el bot: ' + (err.message || ''));
+    }
+  }, [clientId, client?.bot_activo, queryClient]);
 
   // ── Compose hooks ──────────────────────────────────────────────────────────
   // Campos personalizados ya existentes, para que la IA los reutilice en vez
@@ -215,7 +246,7 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
     isAiChatLoading,
     crmContext,
     handleSendAiMessage,
-  } = useClientAiChat(client, [], entradas);
+  } = useClientAiChat(client, documentos, entradas);
 
   // ── Merge custom fields with fixed fields ──────────────────────────────────
   // Los 13 campos migratorios de FIXED_FIELDS_CATALOG siguen siendo columnas
@@ -225,7 +256,7 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
   // resto de los componentes sepan leer/escribir ahí en vez de en una columna.
   const mergedFields = [
     ...FIXED_FIELDS_CATALOG,
-    ...(customFieldsConfig || []).map(cf => ({
+    ...(customFieldsConfig || []).filter(cf => !isOcrDumpField(cf)).map(cf => ({
       id: cf.identificador,
       nombre_campo: cf.nombre_campo,
       requerido: cf.requerido,
@@ -441,34 +472,13 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
     if (!doc?.url_archivo) return;
     const toastId = toast.loading('Analizando documento con IA...');
     try {
-      let downloadUrl = doc.url_archivo;
-      if (!downloadUrl.startsWith('http')) {
-        const { getSignedUrl } = await import('../services/storageService');
-        downloadUrl = await getSignedUrl(doc.url_archivo);
-      }
+      const { downloadDocumentBlob } = await import('../services/storageService');
+      const blob = await downloadDocumentBlob(doc);
 
-      const response = await fetch(downloadUrl);
-      if (!response.ok) {
-        throw new Error(`Error al descargar archivo: HTTP ${response.status}`);
-      }
+      const isPdf = doc.tipo_contenido === 'application/pdf' || (doc.nombre_archivo || '').toLowerCase().endsWith('.pdf');
+      const file = new File([blob], doc.nombre_archivo || (isPdf ? 'documento.pdf' : 'imagen.jpg'), { type: doc.tipo_contenido || (isPdf ? 'application/pdf' : 'image/jpeg') });
 
-      const blob = await response.blob();
-      
-      const textPreview = await blob.slice(0, 15).text();
-      if (textPreview.toLowerCase().includes('<!doctype') || textPreview.toLowerCase().includes('<html')) {
-        throw new Error(`¡El archivo descargado es HTML en vez de PDF! URL: ${downloadUrl}`);
-      }
-
-      const isPdf = doc.tipo_contenido === 'application/pdf';
-      const file = new File([blob], isPdf ? 'documento.pdf' : 'imagen.jpg', { type: doc.tipo_contenido });
-
-      let fileOrBase64 = file;
-      if (isPdf) {
-        const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
-        ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(file));
-      }
-
-      const aiData = await analyzeDocumentImage(fileOrBase64, extraCustomFieldsForAi);
+      const aiData = await analyzeIncomingDocument(file, extraCustomFieldsForAi);
       if (aiData && Object.keys(aiData).filter(k => aiData[k]).length > 0) {
         toast.dismiss(toastId);
         docs.setViewingDocument(null);
@@ -490,16 +500,12 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
         }
 
         // Auto-renombrar inmediatamente
-        const tipo = aiData.TIPO_DOCUMENTO || 'DOCUMENTO';
-        const nombre = aiData.NOMBRE_COMPLETO || 'DESCONOCIDO';
-        const newFileName = `${tipo} - ${nombre}`.toUpperCase();
+        const newFileName = buildClassifiedDocumentName(aiData, doc.nombre_archivo);
         
         aiData.NOMBRE_ARCHIVO = newFileName;
 
         if (doc) {
-          const isUuid = typeof doc.id === 'string' && doc.id.includes('-');
-          const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
-          supabase.from(table).update({ nombre_archivo: newFileName }).eq('id', doc.id);
+          saveDocumentClassification(doc, aiData).catch(() => {});
         }
 
         // Si el documento pertenece a otra persona (familiar), se transfiere y se autocompletan sus datos
@@ -710,6 +716,21 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
         portalLoading={portalLoading}
         onScanChat={handleScanChat}
         isScanningChat={isScanningChat}
+        onEstadoChange={handleEstadoClienteChange}
+        onToggleBot={handleToggleBot}
+        pendingDocsCount={documentos.filter(d => d.estado && d.estado !== 'verificado').length}
+        relationsCount={relaciones.length}
+        openTramitesCount={entradas.filter(e => e.estado_tramite !== 'completada' && e.estado_tramite !== 'cancelada').length}
+      />
+
+      <DuplicateContactsWarning
+        clientId={clientId}
+        duplicateContacts={duplicateContacts}
+        sharedPhoneFamilyContacts={sharedPhoneFamilyContacts}
+        onMergeCompleteCallback={() => fetchClientData(true)}
+        externalShowModal={showMergeModal}
+        setExternalShowModal={setShowMergeModal}
+        onNavigateToClient={onNavigateToClient}
       />
 
       <div
@@ -820,15 +841,6 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
 
       {/* ── Modales ─────────────────────────────────────────────────────────── */}
 
-      <DuplicateContactsWarning
-        clientId={clientId}
-        duplicateContacts={duplicateContacts}
-        onMergeCompleteCallback={() => fetchClientData(true)}
-        externalShowModal={showMergeModal}
-        setExternalShowModal={setShowMergeModal}
-        onNavigateToClient={onNavigateToClient}
-      />
-
       <ClientViewAiChat
         isOpen={isAiChatOpen}
         onClose={() => setIsAiChatOpen(false)}
@@ -836,6 +848,7 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
         input={aiChatInput}
         onInputChange={setAiChatInput}
         onSend={handleSendAiMessage}
+        onQuickPrompt={handleSendAiMessage}
         isLoading={isAiChatLoading}
         crmContext={crmContext}
       />
@@ -873,11 +886,23 @@ export default function ClientView({ clientId, onBack, onNavigateToClient }) {
           <NewClientWizard
             mode="quick"
             onClose={() => relations.setIsNewRelateClientModalOpen(false)}
-            onClientCreated={(newClient) => {
+            onClientCreated={async (newClient) => {
               queryClient.setQueryData(['allClientesBase'], [newClient, ...allClientes]);
-              relations.setSearchQuery('');
-              relations.setSelectedRelateId(newClient.id);
               relations.setIsNewRelateClientModalOpen(false);
+              try {
+                await insertRelacion({
+                  cliente_id: clientId,
+                  cliente_relacionado_id: newClient.id,
+                  tipo_relacion: relations.selectedRelateType || 'familiar',
+                });
+                queryClient.invalidateQueries({ queryKey: ['relations', clientId] });
+                toast.success('Cliente creado y vinculado');
+              } catch (err) {
+                console.error('[ClientView] Error vinculando cliente nuevo:', err);
+                relations.setSearchQuery('');
+                relations.setSelectedRelateId(newClient.id);
+                toast.error('El cliente se creó, pero no se pudo vincular automáticamente.');
+              }
             }}
           />
         )}

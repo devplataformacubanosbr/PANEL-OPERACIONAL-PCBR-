@@ -110,7 +110,9 @@ serve(async (req) => {
         body: JSON.stringify({
           enabled: true,
           url: webhookUrlStr,
-          events: ["MESSAGES_UPSERT"]
+          events: ["MESSAGES_UPSERT"],
+          webhookBase64: true,
+          webhook_base64: true,
         })
       });
       if (!webhookResponse.ok) {
@@ -190,7 +192,7 @@ serve(async (req) => {
 
   } catch (error) {
     console.error("Evolution Manager Error:", error);
-    return new Response(JSON.stringify({ error: error.message }), {
+    return new Response(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 500,
     })

@@ -16,8 +16,8 @@ import { supabase } from '../supabaseClient';
 import { normalizeDateToDDMMYYYY } from '../utils/dateFormatter';
 import { toIsoDate, FIXED_FIELDS_CATALOG } from '../components/clientView.constants';
 import { createCliente, getCliente, insertRelacion } from './clientesService';
-import { getDocuments, reassignDocument } from './storageService';
-import { analyzeDocumentImage } from './aiService';
+import { getDocuments, reassignDocument, downloadDocumentBlob, saveDocumentClassification } from './storageService';
+import { analyzeIncomingDocument } from './aiService';
 
 import {
   validateAndFormatCpf,
@@ -26,6 +26,41 @@ import {
   validateAndFormatDate,
   formatPersonName
 } from '../utils/entityParser';
+import { buildCpfOrFilter, buildPhoneIlikeFilter, CLIENT_IDENTITY_SELECT, identityDocOrFilter, quotePostgrestValue } from '../utils/postgrestFilters';
+
+import {
+  normalizePersonName,
+  isPlaceholderName,
+  tokenizePersonName,
+  cleanCpfDigits,
+  detectPersonMismatchSmart,
+  findBestClientMatch,
+  arePhonesEquivalent,
+} from '../utils/personMatcher';
+import { isPaymentDocument, keepUsefulExtractedFields, restrictExtractedDataByDocumentType } from '../utils/documentExtractionPolicy';
+
+/** Lock compartido en memoria para evitar doble procesamiento simultáneo del mismo documento */
+export const inFlightDocIds = new Set();
+
+const NON_ANALYZABLE_DOC_TYPES = new Set([
+  'FIRMA_DIGITAL',
+  'GENERADO',
+  'PDF_UNICO',
+  'PDF_UNICO_BORRADOR',
+]);
+
+/** Imágenes y PDFs que la IA puede leer. Firmas y PDFs generados se omiten. */
+export function isAnalyzableDoc(doc) {
+  if (!doc) return false;
+  const tipo = String(doc.tipo_documento || '').toUpperCase();
+  if (NON_ANALYZABLE_DOC_TYPES.has(tipo) || tipo.startsWith('PDF_UNICO')) return false;
+  if (doc.tipo_contenido?.startsWith('image/')) return true;
+  if (doc.tipo_contenido === 'application/pdf') return true;
+  const name = (doc.nombre_archivo || '').toLowerCase();
+  return name.endsWith('.pdf') || name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png') || name.endsWith('.webp');
+}
+
+export const normalizeName = normalizePersonName;
 
 const FIXED_COLUMN_IDS = new Set(FIXED_FIELDS_CATALOG.map(f => f.id));
 
@@ -144,24 +179,14 @@ const AI_IGNORED_KEYS = new Set([
   'TIPO_DOCUMENTO',
   'NOMBRE_ARCHIVO',
   'FAMILIARES_MENCIONADOS',
-  'CAMPOS_ADICIONALES'
+  'CAMPOS_ADICIONALES',
+  'FIRMA_BBOX',
+  'MRZ_LINEA_1',
+  'MRZ_LINEA_2',
+  'NOMBRES',
+  'APELLIDOS',
 ]);
 
-const humanizeAiKey = (key) => key.toLowerCase().split('_').filter(Boolean)
-  .map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
-
-const toIdentificador = (key) => key.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-
-const ensureCustomFieldDefinition = async (identificador, nombreCampo) => {
-  const { error } = await supabase.from('config_campos_clientes').insert([{
-    nombre_campo: nombreCampo,
-    identificador,
-    categoria: 'Documentos de Identidad',
-    tipo: 'text',
-    requerido: false,
-  }]);
-  if (error && error.code !== '23505') throw error;
-};
 
 /**
  * Aplica `extractedData` (salida cruda de analyzeDocumentImage) a la fila
@@ -184,10 +209,11 @@ export async function applyExtractedDataToClient({
   targetClientId,
   extractedData,
   targetClientData = null,
-  customFieldsConfig = [],
+  customFieldsConfig: _customFieldsConfig = [],
   skipIfAlreadyFilled = false,
 }) {
   if (!targetClientId || !extractedData) return { applied: [] };
+  extractedData = keepUsefulExtractedFields(restrictExtractedDataByDocumentType(extractedData));
 
   let clientRow = targetClientData;
   if (!clientRow) {
@@ -198,14 +224,7 @@ export async function applyExtractedDataToClient({
   const updates = {};
   const customJsonUpdates = { ...(clientRow?.campos_personalizados || {}) };
   let hasCustomJsonUpdates = false;
-  const newCustomFieldDefs = [];
-  const existingCustomFieldsById = new Map(
-    (customFieldsConfig || []).map(cf => [toIdentificador(cf.identificador), cf.identificador])
-  );
   const applied = [];
-
-  const tipoDocumentoEntry = Object.entries(extractedData).find(([k]) => k.toUpperCase() === 'TIPO_DOCUMENTO');
-  const tipoDocumento = tipoDocumentoEntry ? String(tipoDocumentoEntry[1]).trim().toUpperCase() : '';
 
   for (const [key, value] of Object.entries(extractedData)) {
     if (!value) continue;
@@ -256,7 +275,8 @@ export async function applyExtractedDataToClient({
       let finalValue;
       if (mappedCol === 'cpf') {
         const cpfFmt = validateAndFormatCpf(value);
-        finalValue = cpfFmt || String(value).trim();
+        if (!cpfFmt) continue;
+        finalValue = cpfFmt;
       } else if (mappedCol === 'email') {
         const emailFmt = validateAndFormatEmail(value);
         finalValue = emailFmt || String(value).trim().toLowerCase();
@@ -276,7 +296,8 @@ export async function applyExtractedDataToClient({
       if (FIXED_COLUMN_IDS.has(mappedCol)) {
         const currentValue = clientRow ? clientRow[mappedCol] : null;
         const isCurrentlyEmpty = currentValue === null || currentValue === undefined || String(currentValue).trim() === '';
-        if (!skipIfAlreadyFilled || isCurrentlyEmpty) {
+        const shouldReplacePlaceholderName = mappedCol === 'nombre' && isPlaceholderName(currentValue) && !isPlaceholderName(finalValue);
+        if (!skipIfAlreadyFilled || isCurrentlyEmpty || shouldReplacePlaceholderName) {
           updates[mappedCol] = finalValue;
           applied.push(mappedCol);
         }
@@ -293,24 +314,10 @@ export async function applyExtractedDataToClient({
         }
       }
     } else if (!AI_IGNORED_KEYS.has(upperKey)) {
-      const generatedId = toIdentificador(key);
-      if (!generatedId) continue;
-      const identificador = existingCustomFieldsById.get(generatedId) || generatedId;
-      const currentValue = clientRow?.campos_personalizados?.[identificador];
-      const isCurrentlyEmpty = currentValue === null || currentValue === undefined || String(currentValue).trim() === '';
-      if (skipIfAlreadyFilled && !isCurrentlyEmpty) continue;
-      customJsonUpdates[identificador] = String(value).toUpperCase();
-      hasCustomJsonUpdates = true;
-      applied.push(identificador);
-      if (!existingCustomFieldsById.has(generatedId)) {
-        const label = tipoDocumento ? `${humanizeAiKey(key)} (${tipoDocumento})` : humanizeAiKey(key);
-        newCustomFieldDefs.push({ identificador, nombreCampo: label });
-      }
+      // Un documento solo completa campos conocidos de la ficha.
+      // No crea campos nuevos ni rellena datos ajenos al archivo.
+      continue;
     }
-  }
-
-  for (const { identificador, nombreCampo } of newCustomFieldDefs) {
-    await ensureCustomFieldDefinition(identificador, nombreCampo);
   }
 
   if (hasCustomJsonUpdates) {
@@ -324,132 +331,201 @@ export async function applyExtractedDataToClient({
   return { applied };
 }
 
-function areWordsFuzzyEqual(a, b) {
-  if (a === b) return true;
-  if ((a === 'miguel' && b === 'miquel') || (a === 'miquel' && b === 'miguel')) return true;
-  if (Math.abs(a.length - b.length) > 1) return false;
-  let diff = 0;
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    if (a[i] === b[j]) {
-      i++; j++;
-    } else {
-      diff++;
-      if (diff > 1) return false;
-      if (a.length > b.length) i++;
-      else if (b.length > a.length) j++;
-      else { i++; j++; }
-    }
-  }
-  return true;
+/**
+ * Heurística inteligente de "documento extraviado": ¿el nombre/CPF/documento que
+ * la IA extrajo pertenece claramente a otra persona, distinta del dueño actual?
+ */
+export function detectPersonMismatch(currentCliente, extractedData) {
+  return detectPersonMismatchSmart(currentCliente, extractedData);
 }
 
 /**
- * Heurística de "documento extraviado": ¿el nombre/CPF que la IA extrajo de
- * un documento pertenece claramente a otra persona, distinta del dueño de la
- * cuenta?
+ * Extrae fragmentos ASCII puros (>= 3 letras) de los tokens de un nombre para
+ * buscar en Postgres con ILIKE de forma resistente a acentos y variaciones.
  */
-export function detectPersonMismatch(currentCliente, extractedData) {
-  if (!currentCliente || !extractedData) return false;
+function buildAccentSafeSearchStems(nombre) {
+  const tokens = tokenizePersonName(nombre);
+  const stems = [];
+  for (const tok of tokens) {
+    const asciiRuns = tok.match(/[a-z]{3,}/g) || [];
+    for (const run of asciiRuns) {
+      // Tomar hasta 6 chars para tolerar ligeras variaciones al final (rodriguez/rodrigues)
+      stems.push(run.slice(0, Math.min(run.length, 5)));
+    }
+  }
+  return [...new Set(stems)].slice(0, 4);
+}
 
-  // Un comprobante de residencia o pago no debe crear un cliente nuevo si el titular de factura es un locador
-  const tipoDoc = (extractedData.TIPO_DOCUMENTO || '').toUpperCase();
-  if (tipoDoc.includes('RESIDENCIA') || tipoDoc.includes('PIX') || tipoDoc.includes('PAGO')) {
-    return false;
+/**
+ * Busca un cliente existente en Supabase sin duplicar por variaciones de nombre,
+ * acentos, orden de apellidos, formato de CPF o documentos migratorios.
+ */
+export async function findExistingClientInDb({
+  excludeClientId = null,
+  nombre = '',
+  cpf = '',
+  numero_pasaporte = '',
+  carnet_identidad = '',
+  rnm = '',
+  email = '',
+  telefono = '',
+  matchByPhone = false,
+} = {}) {
+  const target = {
+    nombre,
+    cpf,
+    numero_pasaporte,
+    carnet_identidad,
+    rnm,
+    email,
+    telefono,
+  };
+
+  const candidates = [];
+  const seenIds = new Set();
+  const addCandidates = (rows) => {
+    for (const row of rows || []) {
+      if (!row || seenIds.has(row.id)) continue;
+      if (excludeClientId != null && String(row.id) === String(excludeClientId)) continue;
+      seenIds.add(row.id);
+      candidates.push(row);
+    }
+  };
+
+  const identitySelect = CLIENT_IDENTITY_SELECT;
+
+  // 1. Por CPF (limpio y formateado). El CPF con puntos va entre comillas:
+  // PostgREST trata `.` como separador de filtro.
+  const cleanCpf = cleanCpfDigits(cpf);
+  if (cleanCpf) {
+    const cpfFilter = buildCpfOrFilter(cleanCpf);
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .or(cpfFilter)
+      .limit(10);
+    if (error) throw error;
+    addCandidates(data);
+    const direct = findBestClientMatch(candidates, target, { excludeClientId, matchByPhone });
+    if (direct) return direct;
   }
 
-  // Si ambos tienen CPF de 11 dígitos, el CPF es la fuente de verdad definitiva
-  const cleanExtractedCpf = (extractedData.CPF || '').replace(/\D/g, '');
-  const cleanCurrentCpf = (currentCliente.cpf || '').replace(/\D/g, '');
-
-  if (cleanExtractedCpf.length === 11 && cleanCurrentCpf.length === 11) {
-    if (cleanExtractedCpf === cleanCurrentCpf) return false; // Misma persona
-    return true; // CPFs distintos -> claramente otra persona
+  // 2. Por Pasaporte, Carnet o RNM guardados en campos_personalizados
+  const docFilter = identityDocOrFilter({ numero_pasaporte, carnet_identidad, rnm });
+  if (docFilter) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .or(docFilter)
+      .limit(10);
+    if (error) throw error;
+    addCandidates(data);
+    const docHit = findBestClientMatch(candidates, target, { excludeClientId, matchByPhone });
+    if (docHit) return docHit;
   }
 
-  // Si no se puede comparar por CPF completo, comparar por nombres
-  const currentName = normalizeName(currentCliente.nombre);
-  const extractedName = normalizeName(extractedData.NOMBRE_COMPLETO);
-  if (!currentName || !extractedName) return false;
+  // 3. Por teléfono equivalente, antes del nombre, para no crear otra ficha
+  // de la misma persona cuando el CPF todavía no está cargado.
+  const phoneFilter = buildPhoneIlikeFilter(telefono);
+  if (phoneFilter) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .or(phoneFilter)
+      .limit(20);
+    if (error) throw error;
+    addCandidates((data || []).filter(row => arePhonesEquivalent(row.telefono, telefono)));
+    const phoneHit = findBestClientMatch(candidates, target, { excludeClientId, matchByPhone });
+    if (phoneHit) return phoneHit;
+  }
 
-  const w1 = currentName.split(/\s+/).filter(w => w.length > 2);
-  const w2 = extractedName.split(/\s+/).filter(w => w.length > 2);
-  if (w1.length === 0 || w2.length === 0) return false;
+  // 4. Por Email
+  const cleanEmail = validateAndFormatEmail(email);
+  if (cleanEmail) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .ilike('email', cleanEmail)
+      .limit(5);
+    if (error) throw error;
+    addCandidates((data || []).filter(row => (row.email || '').trim().toLowerCase() === cleanEmail.toLowerCase()));
+    const emailHit = findBestClientMatch(candidates, target, { excludeClientId, matchByPhone });
+    if (emailHit) return emailHit;
+  }
 
-  const sharedWords = w1.filter(a => w2.some(b => areWordsFuzzyEqual(a, b))).length;
-  const anyFirstNameMatches = areWordsFuzzyEqual(w1[0], w2[0]) ||
-                              w1.some(a => w2.includes(a));
+  // 5. Por nombre (stems sin acentos para evitar falsos negativos en Postgres ILIKE)
+  if (nombre && !isPlaceholderName(nombre)) {
+    const stems = buildAccentSafeSearchStems(nombre);
+    if (stems.length > 0) {
+      const nameOr = stems.map(s => `nombre.ilike.${quotePostgrestValue(`%${s}%`)}`).join(',');
+      const { data, error } = await supabase
+        .from('clientes')
+        .select(identitySelect)
+        .or(nameOr)
+        .limit(100);
+      if (error) throw error;
+      addCandidates(data);
+    }
+  }
 
-  const nameIsDifferent = sharedWords === 0 || (sharedWords === 1 && !anyFirstNameMatches);
-
-  return nameIsDifferent;
+  return findBestClientMatch(candidates, target, { excludeClientId, matchByPhone });
 }
 
 /**
  * Cuando detectPersonMismatch da true: busca si la persona del documento ya
- * es cliente (por CPF exacto, si no por nombre) y si no existe la crea --
- * siempre vinculada al cliente dueño de la cuenta vía relaciones_clientes
- * (tipo 'Familiar', misma convención que el flujo manual de
- * ClientViewExtractionModal.handleCreateNewClient). No mueve el documento acá:
- * eso lo hace el caller, porque el mecanismo difiere según el canal
- * (reassignDocument en el dashboard, UPDATE directo en el Edge Function).
+ * es cliente (por CPF, pasaporte/carnet/RNM o nombre normalizado/fuzzy) y si no
+ * existe la crea -- siempre vinculada al cliente dueño de la cuenta vía
+ * relaciones_clientes (tipo 'Familiar').
  */
 export async function resolveOrCreateRelatedClient({ currentCliente, extractedData }) {
-  const cleanCpf = (extractedData.CPF || '').replace(/\D/g, '');
-  const rawCpf = extractedData.CPF || '';
+  const formattedCpf = validateAndFormatCpf(extractedData.CPF) || '';
+  const formattedNombre = (formatPersonName(extractedData.NOMBRE_COMPLETO) || extractedData.NOMBRE_COMPLETO || '').trim().toUpperCase();
 
-  let targetClient = null;
+  let targetClient = await findExistingClientInDb({
+    excludeClientId: currentCliente.id,
+    nombre: formattedNombre,
+    cpf: formattedCpf,
+    numero_pasaporte: extractedData.NUMERO_DOCUMENTO || extractedData.NUMERO_PASAPORTE || '',
+    carnet_identidad: extractedData.CARNET_IDENTIDAD || '',
+    rnm: extractedData.RNM || '',
+    email: extractedData.EMAIL || '',
+  });
+
   let isNewClient = false;
 
-  // 1. Buscar si la persona ya existe por CPF (tanto limpio como con formato)
-  if (cleanCpf.length === 11) {
-    const { data: matchesByCpf } = await supabase
-      .from('clientes')
-      .select('id, nombre, cpf')
-      .neq('id', currentCliente.id)
-      .or(`cpf.eq.${cleanCpf},cpf.eq.${rawCpf}`)
-      .limit(1);
-    if (matchesByCpf && matchesByCpf.length > 0) {
-      targetClient = matchesByCpf[0];
-    }
-  }
-
-  // 2. Si no se encontró por CPF, buscar por nombre
-  if (!targetClient && extractedData.NOMBRE_COMPLETO?.trim()) {
-    const { data: matchesByName } = await supabase
-      .from('clientes')
-      .select('id, nombre, cpf')
-      .neq('id', currentCliente.id)
-      .ilike('nombre', `%${extractedData.NOMBRE_COMPLETO.trim()}%`)
-      .limit(1);
-    if (matchesByName && matchesByName.length > 0) {
-      targetClient = matchesByName[0];
-    }
-  }
-
-  // 3. Si no existe, crear la nueva ficha del familiar
+  // Si no existe, crear la nueva ficha del familiar
   if (!targetClient) {
     const camposPersonalizados = {};
-    if (extractedData.RNM) camposPersonalizados.rnm = extractedData.RNM;
-    if (extractedData.CARNET_IDENTIDAD) camposPersonalizados.carnet_identidad = extractedData.CARNET_IDENTIDAD;
-    if (extractedData.NUMERO_DOCUMENTO) camposPersonalizados.numero_pasaporte = extractedData.NUMERO_DOCUMENTO;
-    if (extractedData.NUMERO_REFUGIO) camposPersonalizados.numero_refugio = extractedData.NUMERO_REFUGIO;
-    if (extractedData.NOMBRE_MADRE) camposPersonalizados.nombre_madre = extractedData.NOMBRE_MADRE;
-    if (extractedData.NOMBRE_PADRE) camposPersonalizados.nombre_padre = extractedData.NOMBRE_PADRE;
+    if (extractedData.RNM) camposPersonalizados.rnm = String(extractedData.RNM).trim().toUpperCase();
+    if (extractedData.CARNET_IDENTIDAD) camposPersonalizados.carnet_identidad = String(extractedData.CARNET_IDENTIDAD).trim().toUpperCase();
+    if (extractedData.NUMERO_DOCUMENTO) camposPersonalizados.numero_pasaporte = String(extractedData.NUMERO_DOCUMENTO).trim().toUpperCase();
+    if (extractedData.NUMERO_REFUGIO) camposPersonalizados.numero_refugio = String(extractedData.NUMERO_REFUGIO).trim().toUpperCase();
+    if (extractedData.NOMBRE_MADRE) camposPersonalizados.nombre_madre = String(extractedData.NOMBRE_MADRE).trim().toUpperCase();
+    if (extractedData.NOMBRE_PADRE) camposPersonalizados.nombre_padre = String(extractedData.NOMBRE_PADRE).trim().toUpperCase();
 
-    targetClient = await createCliente({
-      nombre: extractedData.NOMBRE_COMPLETO?.toUpperCase() || 'NUEVO FAMILIAR',
-      cpf: rawCpf,
-      nacionalidad: extractedData.NACIONALIDAD?.toUpperCase() || '',
-      fecha_nacimiento: extractedData.FECHA_NACIMIENTO ? toIsoDate(normalizeDateToDDMMYYYY(extractedData.FECHA_NACIMIENTO)) : null,
-      sexo: extractedData.SEXO?.toUpperCase() || '',
-      estado_cliente: 'nuevo',
-      canal_adquisicion: 'Familiar Vinculado',
-      ...(Object.keys(camposPersonalizados).length > 0 ? { campos_personalizados: camposPersonalizados } : {}),
-    });
-    isNewClient = true;
+    const dateNorm = extractedData.FECHA_NACIMIENTO ? validateAndFormatDate(extractedData.FECHA_NACIMIENTO) : { iso: null };
+    const isoDob = dateNorm.iso || (extractedData.FECHA_NACIMIENTO ? toIsoDate(normalizeDateToDDMMYYYY(extractedData.FECHA_NACIMIENTO)) : null);
+    const validIsoDob = isoDob && /^\d{4}-\d{2}-\d{2}$/.test(isoDob) ? isoDob : null;
+
+    try {
+      targetClient = await createCliente({
+        nombre: formattedNombre || 'NUEVO FAMILIAR',
+        cpf: formattedCpf || null,
+        nacionalidad: extractedData.NACIONALIDAD?.toUpperCase() || '',
+        fecha_nacimiento: validIsoDob,
+        sexo: extractedData.SEXO?.toUpperCase() || '',
+        estado_cliente: 'nuevo',
+        canal_adquisicion: 'Familiar Vinculado',
+        ...(Object.keys(camposPersonalizados).length > 0 ? { campos_personalizados: camposPersonalizados } : {}),
+      });
+      isNewClient = true;
+    } catch (err) {
+      if (err?.code !== 'DUPLICATE_CLIENT' || !err.existingClient) throw err;
+      targetClient = err.existingClient;
+    }
   }
 
-  // 4. Crear relación en relaciones_clientes (bidireccional/única)
+  // Crear relación en relaciones_clientes (bidireccional/única)
   const { data: existingRelation } = await supabase
     .from('relaciones_clientes')
     .select('id')
@@ -482,28 +558,30 @@ export async function resolveOrCreateRelatedClient({ currentCliente, extractedDa
 export async function createAndLinkRelative({ currentCliente, relativeData }) {
   if (!currentCliente || !relativeData?.nombre) return null;
 
-  const rawName = relativeData.nombre.trim().toUpperCase();
-  let query = supabase.from('clientes').select('id, nombre, cpf').neq('id', currentCliente.id);
-  if (relativeData.cpf) {
-    query = query.eq('cpf', relativeData.cpf);
-  } else {
-    query = query.ilike('nombre', `%${rawName}%`);
-  }
-  const { data: matches } = await query.limit(1);
+  const rawName = (formatPersonName(relativeData.nombre) || relativeData.nombre).trim().toUpperCase();
+  const formattedCpf = validateAndFormatCpf(relativeData.cpf) || '';
 
-  let targetClient;
+  let targetClient = await findExistingClientInDb({
+    excludeClientId: currentCliente.id,
+    nombre: rawName,
+    cpf: formattedCpf,
+  });
+
   let isNew = false;
 
-  if (matches && matches.length > 0) {
-    targetClient = matches[0];
-  } else {
-    targetClient = await createCliente({
-      nombre: rawName,
-      cpf: relativeData.cpf || '',
-      estado_cliente: 'nuevo',
-      canal_adquisicion: 'Familiar Vinculado'
-    });
-    isNew = true;
+  if (!targetClient) {
+    try {
+      targetClient = await createCliente({
+        nombre: rawName,
+        cpf: formattedCpf || null,
+        estado_cliente: 'nuevo',
+        canal_adquisicion: 'Familiar Vinculado'
+      });
+      isNew = true;
+    } catch (err) {
+      if (err?.code !== 'DUPLICATE_CLIENT' || !err.existingClient) throw err;
+      targetClient = err.existingClient;
+    }
   }
 
   const tipoRelacion = relativeData.parentesco?.trim() || 'Familiar';
@@ -546,7 +624,7 @@ export async function createAndLinkRelative({ currentCliente, relativeData }) {
  *
  * @returns {Promise<{ moved: boolean, targetClient: object, isNewClient: boolean }>}
  */
-export async function resolvePersonAndApplyData({ currentCliente, extractedData, customFieldsConfig = [], moveDocument }) {
+export async function resolvePersonAndApplyData({ currentCliente, extractedData, customFieldsConfig = [], moveDocument, detectFamilies = true }) {
   // Si la imagen está borrosa o ilegible, NO inventar datos ni autocompletar la ficha
   if (extractedData.DOCUMENTO_BORROSO === true || extractedData.ILEGIBLE === true) {
     return {
@@ -558,14 +636,19 @@ export async function resolvePersonAndApplyData({ currentCliente, extractedData,
     };
   }
 
-  if (detectPersonMismatch(currentCliente, extractedData)) {
+  if (detectFamilies && detectPersonMismatch(currentCliente, extractedData)) {
     const { targetClient, isNewClient } = await resolveOrCreateRelatedClient({ currentCliente, extractedData });
 
     const tipoDoc = extractedData.TIPO_DOCUMENTO || 'DOCUMENTO';
     const personaNombre = targetClient.nombre || extractedData.NOMBRE_COMPLETO || '';
     const suggestedFileName = personaNombre ? `${tipoDoc.toUpperCase()} - ${personaNombre.toUpperCase()}` : null;
 
-    if (moveDocument) await moveDocument(targetClient.id, suggestedFileName);
+    if (moveDocument) {
+      const moveResult = await moveDocument(targetClient.id, suggestedFileName);
+      if (moveResult && moveResult.success === false) {
+        throw new Error(moveResult.error || 'No se pudo pasar el documento al cliente correcto.');
+      }
+    }
 
     await applyExtractedDataToClient({
       targetClientId: targetClient.id,
@@ -585,52 +668,6 @@ export async function resolvePersonAndApplyData({ currentCliente, extractedData,
   return { moved: false, targetClient: currentCliente, isNewClient: false, isBlurry: false };
 }
 
-async function downloadDocBlob(doc) {
-  if (doc?.url_archivo?.startsWith('http')) {
-    try {
-      const resp = await fetch(doc.url_archivo);
-      if (resp.ok) return await resp.blob();
-    } catch  {}
-  }
-
-  const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
-  const bucket = isPendiente ? 'whatsapp_media' : 'documentos_operacionales';
-  let path = doc.url_archivo;
-  if (path?.startsWith('http')) {
-    const parts = path.split(`/${bucket}/`);
-    path = parts.length === 2 ? decodeURIComponent(parts[1].split('?')[0]) : null;
-  }
-  if (!path) throw new Error('No se pudo resolver la ruta del archivo en el storage.');
-  const { data, error } = await supabase.storage.from(bucket).download(path);
-  if (error || !data) throw error || new Error('No se pudo descargar el archivo.');
-  return data;
-}
-
-const isAnalyzableDoc = (doc) => {
-  if (doc.tipo_contenido?.startsWith('image/')) return true;
-  if (doc.tipo_contenido === 'application/pdf') return true;
-  const name = (doc.nombre_archivo || '').toLowerCase();
-  return name.endsWith('.pdf') || name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png') || name.endsWith('.webp');
-};
-
-/**
- * "Organizar documentos" -- botón en la lista de documentos del cliente.
- * Recorre TODOS sus documentos analizables (imágenes/PDFs que no estén ya
- * descartados), corre la extracción IA de cada uno y:
- *   - Si no encuentra ningún dato legible -> lo descarta (estado 'rechazado'
- *     en documentos_operacionales, usando la columna que ya existía en el
- *     schema pero no se usaba desde ningún lado del código; los documentos
- *     de WhatsApp en documentos_pendientes no tienen esa columna, así que
- *     esos se dejan sin tocar -- se cuentan como "omitidos").
- *   - Si detecta que es de otra persona -> crea/vincula el cliente
- *     relacionado y le mueve el documento (resolvePersonAndApplyData).
- *   - Si es del cliente actual -> aplica los datos extraídos (solo campos
- *     todavía vacíos).
- * Corre secuencial (no en paralelo) para no reventar el límite de tokens/min
- * de Groq mandando varias imágenes a la vez.
- *
- * @returns {Promise<{analizados: number, movidos: number, aplicados: number, descartados: number, omitidos: number, errores: Array}>}
- */
 export async function organizeClientDocuments({ clienteId, extraCustomFieldsForAi = [] }) {
   const documentos = await getDocuments(clienteId);
   const candidatos = documentos.filter(d => isAnalyzableDoc(d) && d.estado !== 'rechazado');
@@ -638,17 +675,22 @@ export async function organizeClientDocuments({ clienteId, extraCustomFieldsForA
   const resumen = { analizados: 0, movidos: 0, aplicados: 0, descartados: 0, omitidos: 0, errores: [] };
 
   for (const doc of candidatos) {
+    const docKey = String(doc.id);
+    if (inFlightDocIds.has(docKey)) {
+      resumen.omitidos += 1;
+      continue;
+    }
+    inFlightDocIds.add(docKey);
     try {
-      const blob = await downloadDocBlob(doc);
+      const blob = await downloadDocumentBlob(doc);
       const isPdf = doc.tipo_contenido === 'application/pdf' || (doc.nombre_archivo || '').toLowerCase().endsWith('.pdf');
 
-      let fileOrBase64 = blob;
-      if (isPdf) {
-        const { convertPdfPageToImageBase64 } = await import('./pdfToImage');
-        ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(blob));
-      }
-
-      const aiData = await analyzeDocumentImage(fileOrBase64, extraCustomFieldsForAi);
+      const fileForAi = new File(
+        [blob],
+        doc.nombre_archivo || (isPdf ? 'documento.pdf' : 'documento.jpg'),
+        { type: isPdf ? 'application/pdf' : (doc.tipo_contenido || blob.type || 'image/jpeg') }
+      );
+      const aiData = await analyzeIncomingDocument(fileForAi, extraCustomFieldsForAi);
       resumen.analizados += 1;
 
       // Si la imagen está borrosa o ilegible, marcar claramente y no inventar datos
@@ -674,7 +716,8 @@ export async function organizeClientDocuments({ clienteId, extraCustomFieldsForA
         continue;
       }
 
-      const tieneDatos = Object.keys(aiData).filter(k => aiData[k] && !['DOCUMENTO_BORROSO', 'ILEGIBLE', 'MOTIVO_ILEGIBLE'].includes(k)).length > 0;
+      const esPago = isPaymentDocument(aiData.TIPO_DOCUMENTO, doc.nombre_archivo);
+      const tieneDatos = esPago || Object.keys(aiData).filter(k => aiData[k] && !['DOCUMENTO_BORROSO', 'ILEGIBLE', 'MOTIVO_ILEGIBLE'].includes(k)).length > 0;
       if (!tieneDatos) {
         const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
         if (isPendiente) {
@@ -706,20 +749,16 @@ export async function organizeClientDocuments({ clienteId, extraCustomFieldsForA
         // Auto-renombrar también el documento del titular para que quede limpio y uniforme
         const tipoDoc = aiData.TIPO_DOCUMENTO || 'DOCUMENTO';
         const personaNombre = clienteActual.nombre || aiData.NOMBRE_COMPLETO || '';
-        if (personaNombre) {
+        if (personaNombre || esPago) {
           const isUuid = typeof doc.id === 'string' && doc.id.includes('-');
-          const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
-          await supabase.from(table).update({
-            nombre_archivo: formattedName,
-            ...(isUuid ? { verificado: true } : { estado: 'verificado' })
-          }).eq('id', doc.id);
+          await saveDocumentClassification(doc, aiData, isUuid ? { verificado: true } : { estado: 'verificado' });
 
           // Si es un documento con firma, extraer firma digital en caneta azul automáticamente
           const isSignable = tipoDoc.includes('PASAPORTE') || tipoDoc.includes('CARNET') || tipoDoc.includes('RNM') || Boolean(aiData.FIRMA_BBOX?.found);
           if (isSignable) {
             try {
               const { autoExtractClientSignature } = await import('./autonomousAgentService');
-              await autoExtractClientSignature(clienteId, fileOrBase64, personaNombre, () => {}, aiData.FIRMA_BBOX);
+              await autoExtractClientSignature(clienteId, fileForAi, personaNombre, () => {}, aiData.FIRMA_BBOX);
             } catch  {}
           }
         }
@@ -727,6 +766,8 @@ export async function organizeClientDocuments({ clienteId, extraCustomFieldsForA
     } catch (err) {
       console.error(`[clientExtractionService] Error organizando documento ${doc.id}:`, err);
       resumen.errores.push({ documentoId: doc.id, nombre: doc.nombre_archivo, error: err.message });
+    } finally {
+      inFlightDocIds.delete(docKey);
     }
   }
 

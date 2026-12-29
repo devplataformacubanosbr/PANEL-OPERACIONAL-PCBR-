@@ -55,6 +55,9 @@ export default function ImportClientsModal({ onClose, onImportComplete }) {
         toast.success(`${res.insertedCount} cliente(s) importado(s)`);
         onImportComplete?.();
       }
+      if (res.skippedCount > 0) {
+        toast.success(`${res.skippedCount} fila(s) ya existían y no se duplicaron`);
+      }
       if (res.failedRows.length > 0 && res.insertedCount === 0) {
         toast.error("No se pudo importar ninguna fila.");
       }

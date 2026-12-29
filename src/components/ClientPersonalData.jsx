@@ -7,6 +7,7 @@ import toast from 'react-hot-toast';
 import { formatDate } from '../utils/dateFormatter';
 import useHorizontalDragScroll from '../hooks/useHorizontalDragScroll';
 import { DEFAULT_CLIENT_CATEGORIES, ESTADO_CIVIL_OPTIONS, SEXO_OPTIONS, toIsoDate, toSlashDate } from './clientView.constants';
+import { isOcrDumpField } from '../utils/documentExtractionPolicy';
 
 function SortableFieldRow({ id, children }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
@@ -65,9 +66,8 @@ const ClientPersonalData = ({
 }) => {
   // Estos identificadores de "Documentos de Identidad" ya se muestran con su
   // propio diseño agrupado en "Documentos Asociados" (docGroups, más abajo);
-  // se excluyen aquí para no duplicarlos. Cualquier campo NUEVO que un admin
-  // agregue en esa categoría (vía ConfigCamposClientesSettings) no está en esta
-  // lista, así que sí pasa por el listado genérico y queda visible.
+  // se excluyen aquí para no duplicarlos. Los restos de OCR no se listan.
+  // Un campo nuevo que un admin agregue en esa categoría sí queda visible.
   const DOC_GROUP_FIELD_IDS = new Set([
     'rnm', 'numero_pasaporte', 'fecha_emision_pasaporte', 'fecha_vencimiento_pasaporte',
     'numero_refugio', 'fecha_vencimiento_refugio', 'carnet_identidad'
@@ -82,7 +82,10 @@ const ClientPersonalData = ({
   // saliendo en el listado genérico de su categoría.
   const isDateLikeField = (f) => f.tipo === 'date' || /fecha|vencimiento|emision|validade/.test(String(f.id));
   const customDocFields = fixedFields.filter(f =>
-    f.is_custom_json && f.category_name === 'Documentos de Identidad' && !DOC_GROUP_FIELD_IDS.has(f.id)
+    f.is_custom_json
+    && f.category_name === 'Documentos de Identidad'
+    && !DOC_GROUP_FIELD_IDS.has(f.id)
+    && !isOcrDumpField(f)
   );
   const customDocDateFields = customDocFields.filter(isDateLikeField);
   const dynamicDocGroups = customDocFields
@@ -267,6 +270,7 @@ const ClientPersonalData = ({
   const sectionData = [];
   sectionFields.forEach(campo => {
     if (currentCategory === 'Documentos de Identidad' && (DOC_GROUP_FIELD_IDS.has(campo.id) || DYNAMIC_DOC_CARD_IDS.has(campo.id))) return;
+    if (isOcrDumpField(campo)) return;
     if (campo.id === 'direccion') return; // se renderiza como su propia sección más abajo
 
     let val = '';

@@ -6,9 +6,36 @@ import { formatDate } from '../utils/dateFormatter';
 import { useOrganization } from '../context/OrganizationContext';
 import { SkeletonCard } from './ui/SkeletonCard';
 import { useQuery } from '@tanstack/react-query';
+import { ESTADO_CIVIL_OPTIONS, SEXO_OPTIONS } from './clientView.constants';
 
 const FETCH_PAGE_SIZE = 1000;
 const PAGE_RENDER_BATCH = 150;
+
+const CIVIL_STEMS = {
+  'Solteiro(a)': ['solt'],
+  'Casado(a)': ['casad'],
+  'Divorciado(a)': ['divorc'],
+  'Viúvo(a)': ['viud', 'viuv'],
+  'União Estável': ['union', 'uniao'],
+  'Separado(a) Judicialmente': ['separad'],
+  Outro: ['outro', 'otro'],
+};
+
+const normalizeFilterText = (value) => String(value || '')
+  .toLowerCase()
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '');
+
+const toIsoDay = (val) => {
+  if (!val) return '';
+  const raw = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const slash = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (slash) return `${slash[3]}-${slash[2]}-${slash[1]}`;
+  return '';
+};
+
+const hasValue = (value) => value != null && String(value).trim() !== '';
 
 // Identificadores que SIGUEN siendo columnas reales de `clientes` — se pueden
 // ordenar directo con `.order(sortField, ...)`. Cualquier otro sortField se
@@ -46,7 +73,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
     error: queryError,
     refetch,
   } = useQuery({
-    queryKey: ['clientesList', sortField, sortOrder, activeTab, filterNacionalidad, filterEstadoCivil, filterSexo],
+    queryKey: ['clientesList', sortField, sortOrder, activeTab],
     staleTime: 30_000,
     queryFn: async () => {
       const orderExpr = FIXED_SORT_COLUMNS.has(sortField) ? sortField : `campos_personalizados->>${sortField}`;
@@ -60,15 +87,6 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
 
         if (activeTab !== 'todos') {
           query = query.eq('estado_cliente', activeTab);
-        }
-        if (filterNacionalidad !== 'all') {
-          query = query.ilike('nacionalidad', `%${filterNacionalidad}%`);
-        }
-        if (filterEstadoCivil !== 'all') {
-          query = query.ilike('estado_civil', `%${filterEstadoCivil}%`);
-        }
-        if (filterSexo !== 'all') {
-          query = query.ilike('sexo', `%${filterSexo}%`);
         }
         return query;
       };
@@ -126,15 +144,22 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
     enabled: !orgLoading,
   });
 
-  const totalCount = allFetchedClientes.length;
+  const { data: distinctNationalities = [] } = useQuery({
+    queryKey: ['clientesNacionalidades'],
+    enabled: !orgLoading,
+    staleTime: 5 * 60_000,
+    queryFn: async () => {
+      const { data, error } = await supabase.from('clientes').select('nacionalidad').not('nacionalidad', 'is', null);
+      if (error) throw error;
+      const set = new Set();
+      (data || []).forEach(row => {
+        if (row.nacionalidad) set.add(row.nacionalidad.trim().toUpperCase());
+      });
+      return Array.from(set).sort();
+    },
+  });
 
-  const distinctNationalities = useMemo(() => {
-    const set = new Set();
-    allFetchedClientes.forEach(c => {
-      if (c.nacionalidad) set.add(c.nacionalidad.trim().toUpperCase());
-    });
-    return Array.from(set).sort();
-  }, [allFetchedClientes]);
+  const totalCount = allFetchedClientes.length;
 
   const filteredClientes = useMemo(() => {
     const qRaw = searchQuery ? String(searchQuery).toLowerCase().trim() : '';
@@ -160,18 +185,39 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
       }
 
       if (dateFrom || dateTo) {
-        const fieldVal = c[dateFilterType];
-        if (!fieldVal) return false;
-        const isoDay = String(fieldVal).slice(0, 10);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) return false;
+        const isoDay = toIsoDay(c[dateFilterType]);
+        if (!isoDay) return false;
         if (dateFrom && isoDay < dateFrom) return false;
         if (dateTo && isoDay > dateTo) return false;
       }
 
+      if (filterNacionalidad !== 'all') {
+        if (normalizeFilterText(c.nacionalidad) !== normalizeFilterText(filterNacionalidad)) return false;
+      }
+
+      if (filterEstadoCivil !== 'all') {
+        const stored = normalizeFilterText(c.estado_civil);
+        const stems = CIVIL_STEMS[filterEstadoCivil] || [normalizeFilterText(filterEstadoCivil)];
+        if (!stems.some(stem => stored.includes(stem))) return false;
+      }
+
+      if (filterSexo !== 'all') {
+        const stored = normalizeFilterText(c.sexo);
+        const wanted = normalizeFilterText(filterSexo);
+        if (wanted.startsWith('fem')) {
+          if (!stored.startsWith('fem')) return false;
+        } else if (wanted.startsWith('masc')) {
+          if (!stored.startsWith('masc')) return false;
+        } else if (stored !== wanted) {
+          return false;
+        }
+      }
+
       if (filterMissingDoc !== 'all') {
-        if (filterMissingDoc === 'no_cpf' && c.cpf) return false;
-        if (filterMissingDoc === 'no_pasaporte' && c.campos_personalizados?.numero_pasaporte) return false;
-        if (filterMissingDoc === 'no_rnm' && (c.campos_personalizados?.rnm || c.campos_personalizados?.rne)) return false;
+        const json = c.campos_personalizados || {};
+        if (filterMissingDoc === 'no_cpf' && hasValue(c.cpf)) return false;
+        if (filterMissingDoc === 'no_pasaporte' && (hasValue(c.numero_pasaporte) || hasValue(json.numero_pasaporte))) return false;
+        if (filterMissingDoc === 'no_rnm' && (hasValue(c.rnm) || hasValue(json.rnm) || hasValue(c.rne) || hasValue(json.rne))) return false;
       }
 
       if (dirQuery !== '') {
@@ -192,7 +238,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
 
       return true;
     });
-  }, [allFetchedClientes, searchQuery, dateFrom, dateTo, dateFilterType, filterMissingDoc, filterDireccion, filterCiudadOrigen]);
+  }, [allFetchedClientes, searchQuery, dateFrom, dateTo, dateFilterType, filterMissingDoc, filterDireccion, filterCiudadOrigen, filterNacionalidad, filterEstadoCivil, filterSexo]);
 
   // Reiniciar el lote renderizado cuando cambian la búsqueda o los filtros
   useEffect(() => {
@@ -213,7 +259,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
     }
   };
 
-  if (loading) {
+  if (orgLoading || loading) {
     return (
       <div style={{ padding: '1.5rem 2rem' }} className="animate-fade-in">
         <div style={{ marginBottom: '2rem' }}>
@@ -244,7 +290,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
   }
 
   return (
-    <div style={{ padding: '2.5rem', maxWidth: '1200px', margin: '0 auto' }} className="animate-fade-in">
+    <div style={{ padding: '2.5rem', maxWidth: '1400px', margin: '0 auto' }} className="animate-fade-in">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2rem' }}>
         <div>
           <h1 style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--color-text-primary)' }}>Directorio de Clientes ({filteredClientes.length} visibles | Total: {totalCount})</h1>
@@ -253,7 +299,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
       </div>
 
       <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1.5rem', position: 'relative' }}>
-        {['todos', 'nuevo', 'en tramite', 'finalizado'].map(tab => (
+        {['todos', 'nuevo', 'verificado', 'inactivo', 'vip'].map(tab => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
@@ -337,7 +383,7 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                 <select className="form-input" value={filterNacionalidad} onChange={e => setFilterNacionalidad(e.target.value)} style={{ width: '100%', fontSize: '0.875rem' }}>
                   <option value="all">Cualquier Nacionalidad</option>
                   {distinctNationalities.map(nac => (
-                    <option key={nac} value={nac.toLowerCase()}>{nac}</option>
+                    <option key={nac} value={nac}>{nac}</option>
                   ))}
                 </select>
               </div>
@@ -347,11 +393,9 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                 <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: 500, color: 'var(--color-text-secondary)', marginBottom: '0.5rem' }}>Estado Civil</label>
                 <select className="form-input" value={filterEstadoCivil} onChange={e => setFilterEstadoCivil(e.target.value)} style={{ width: '100%', fontSize: '0.875rem' }}>
                   <option value="all">Cualquier Estado Civil</option>
-                  <option value="soltero">Soltero(a)</option>
-                  <option value="casado">Casado(a)</option>
-                  <option value="divorciado">Divorciado(a)</option>
-                  <option value="viudo">Viudo(a)</option>
-                  <option value="union">Unión Estable</option>
+                  {ESTADO_CIVIL_OPTIONS.map(opt => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
                 </select>
               </div>
 
@@ -360,8 +404,9 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                 <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: 500, color: 'var(--color-text-secondary)', marginBottom: '0.5rem' }}>Sexo</label>
                 <select className="form-input" value={filterSexo} onChange={e => setFilterSexo(e.target.value)} style={{ width: '100%', fontSize: '0.875rem' }}>
                   <option value="all">Ambos</option>
-                  <option value="masculino">Masculino</option>
-                  <option value="femenino">Femenino</option>
+                  {SEXO_OPTIONS.map(opt => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
                 </select>
               </div>
 
@@ -442,6 +487,14 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                   Documento {sortField === 'cpf' && (sortOrder === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />)}
                 </div>
               </th>
+              <th onClick={() => handleSort('telefono')} style={{ padding: '1rem', fontWeight: 500, cursor: 'pointer' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                  Teléfono {sortField === 'telefono' && (sortOrder === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />)}
+                </div>
+              </th>
+              <th style={{ padding: '1rem', fontWeight: 500 }}>
+                Trámite
+              </th>
               <th onClick={() => handleSort('fecha_vencimiento_pasaporte')} style={{ padding: '1rem', fontWeight: 500, cursor: 'pointer', color: sortField.includes('vencimiento') ? 'var(--color-primary)' : 'inherit' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
                   <Calendar size={14} /> Vencimiento {sortField === 'fecha_vencimiento_pasaporte' && (sortOrder === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />)}
@@ -477,15 +530,21 @@ export default function ClientListView({ onNavigateToClient, searchQuery }) {
                 <td style={{ padding: '1rem', color: 'var(--color-text-secondary)' }}>
                   <div>{cliente.cpf || cliente.campos_personalizados?.numero_pasaporte || cliente.campos_personalizados?.rnm || '—'}</div>
                 </td>
+                <td style={{ padding: '1rem', color: 'var(--color-text-secondary)' }}>
+                  {cliente.telefono || '—'}
+                </td>
+                <td style={{ padding: '1rem', color: 'var(--color-text-secondary)' }}>
+                  {cliente.campos_personalizados?.tramite || cliente.tramite || '—'}
+                </td>
                 <td style={{ padding: '1rem', color: 'var(--color-primary)', fontWeight: 500 }}>
                   {cliente.campos_personalizados?.fecha_vencimiento_pasaporte ? formatDate(cliente.campos_personalizados.fecha_vencimiento_pasaporte) : (cliente.campos_personalizados?.fecha_vencimiento_refugio ? formatDate(cliente.campos_personalizados.fecha_vencimiento_refugio) : <span style={{ color: 'var(--color-text-muted)', fontSize: '0.75rem', fontWeight: 400 }}>Sin fecha</span>)}
                 </td>
                 <td style={{ padding: '1rem' }}>
                   <span style={{
                     padding: '0.125rem 0.375rem', borderRadius: '4px', fontSize: '0.65rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', border: '1px solid transparent',
-                    background: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando-bg)' : 'var(--status-completada-bg)',
-                    color: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando)' : 'var(--status-completada)',
-                    borderColor: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando-border)' : 'var(--status-completada-border)'
+                    background: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando-bg)' : cliente.estado_cliente === 'inactivo' ? 'var(--color-bg-elevated)' : 'var(--status-completada-bg)',
+                    color: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando)' : cliente.estado_cliente === 'inactivo' ? 'var(--color-text-muted)' : 'var(--status-completada)',
+                    borderColor: cliente.estado_cliente === 'nuevo' ? 'var(--status-procesando-border)' : cliente.estado_cliente === 'inactivo' ? 'var(--color-border)' : 'var(--status-completada-border)'
                   }}>
                     {cliente.estado_cliente || 'nuevo'}
                   </span>

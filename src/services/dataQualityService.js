@@ -12,6 +12,14 @@ import {
   parseBrazilianAddress,
   extractEntitiesRegex
 } from '../utils/entityParser';
+import {
+  arePhonesEquivalent,
+  cleanCpfDigits,
+  comparePersonNames,
+  isPlaceholderName,
+  normalizePersonName,
+} from '../utils/personMatcher';
+import { parseStorageLocation, rescueMissingChatDocuments } from './storageService';
 
 /**
  * Obtiene un diagnóstico del estado actual de calidad de los datos en la base de datos.
@@ -295,4 +303,314 @@ export async function synchronizeCustomFields() {
   }
 
   return { updated };
+}
+
+/**
+ * Escanea mensajes con adjuntos (WhatsApp/Kommo) y formularios (Tally) que
+ * aún no existen en la documentación del cliente (`documentos_pendientes` /
+ * `documentos_operacionales`), los descarga a Storage si hace falta y los registra.
+ */
+export async function syncMissingDocumentsFromSources(onProgress = null) {
+  let rescuedFromForms = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  const chatRescue = await rescueMissingChatDocuments({
+    familyOcr: 'recent',
+    onProgress: (progress) => onProgress?.({
+      current: progress.current,
+      total: progress.total,
+      rescuedFromChats: progress.inserted,
+      rescuedFromForms: 0,
+    }),
+  });
+  const rescuedFromChats = chatRescue.inserted || 0;
+
+  // Formularios con URLs de archivos subidos (Tally)
+  const { data: formRows } = await supabase
+    .from('formularios_clientes')
+    .select('id, cliente_id, tipo_formulario, respuestas')
+    .limit(1000);
+
+  const existingByClient = new Map();
+  const loadClientExistingDocs = async (clienteId) => {
+    if (existingByClient.has(clienteId)) return existingByClient.get(clienteId);
+    const [pendRes, opRes] = await Promise.all([
+      supabase.from('documentos_pendientes').select('url_archivo, nombre_archivo').eq('cliente_id', clienteId),
+      supabase.from('documentos_operacionales').select('url_archivo, nombre_archivo').eq('id_cliente', clienteId),
+    ]);
+    if (pendRes.error) throw pendRes.error;
+    if (opRes.error) throw opRes.error;
+    const urlSet = new Set();
+    const pathSet = new Set();
+    const nameSet = new Set();
+    for (const d of [...(pendRes.data || []), ...(opRes.data || [])]) {
+      if (d.url_archivo) {
+        urlSet.add(d.url_archivo);
+        const loc = parseStorageLocation(d.url_archivo, 'whatsapp_media');
+        if (loc.path) pathSet.add(loc.path);
+      }
+      if (d.nombre_archivo) nameSet.add(d.nombre_archivo.toLowerCase());
+    }
+    const entry = { urlSet, pathSet, nameSet };
+    existingByClient.set(clienteId, entry);
+    return entry;
+  };
+
+  // Rescatar URLs de archivos adjuntos guardadas en formularios_clientes (Tally)
+  for (const form of (formRows || [])) {
+    if (!form.cliente_id || !form.respuestas || typeof form.respuestas !== 'object') continue;
+    const existing = await loadClientExistingDocs(form.cliente_id);
+
+    const flatUrls = [];
+    const scanObj = (obj, prefix = '') => {
+      for (const [k, v] of Object.entries(obj || {})) {
+        if (typeof v === 'string' && v.startsWith('http') && /(tally|storage|amazonaws|upload|file|pdf|jpg|jpeg|png|webp)/i.test(v)) {
+          flatUrls.push({ label: prefix || k, url: v });
+        } else if (Array.isArray(v)) {
+          v.forEach((item) => {
+            if (typeof item === 'string' && item.startsWith('http')) flatUrls.push({ label: k, url: item });
+            else if (item && typeof item === 'object' && typeof item.url === 'string' && item.url.startsWith('http')) {
+              flatUrls.push({ label: k, url: item.url, name: item.name });
+            }
+          });
+        } else if (v && typeof v === 'object') {
+          scanObj(v, k);
+        }
+      }
+    };
+    scanObj(form.respuestas);
+
+    for (const item of flatUrls) {
+      const docLabel = `${item.label}${item.name ? ' - ' + item.name : ''}`.slice(0, 180);
+      if (existing.urlSet.has(item.url) || existing.nameSet.has(docLabel.toLowerCase())) {
+        skipped++;
+        continue;
+      }
+      try {
+        const resp = await fetch(item.url);
+        if (!resp.ok) { failed++; continue; }
+        const blob = await resp.blob();
+        const mimeType = resp.headers.get('content-type') || blob.type || 'application/octet-stream';
+        const rawExt = (item.name || '').split('.').pop()?.toLowerCase() || (mimeType.split('/')[1] || 'bin').split(';')[0];
+        const ext = rawExt.replace(/[^a-z0-9]/g, '') || 'bin';
+        const storagePath = `${form.cliente_id}/${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`;
+
+        const { error: upErr } = await supabase.storage
+          .from('documentos_operacionales')
+          .upload(storagePath, blob, { contentType: mimeType, upsert: false });
+        if (upErr) { failed++; continue; }
+
+        const { error: insErr } = await supabase.from('documentos_operacionales').insert({
+          id_cliente: form.cliente_id,
+          tipo_documento: mimeType.startsWith('image/') ? 'FOTO' : 'COMPROBANTE',
+          nombre_archivo: docLabel,
+          url_archivo: storagePath,
+          tamaño_bytes: blob.size,
+          tipo_contenido: mimeType,
+          subido_por: 'Tally Form',
+          estado: 'pendiente',
+        });
+        if (!insErr) {
+          rescuedFromForms++;
+          existing.urlSet.add(item.url);
+          existing.nameSet.add(docLabel.toLowerCase());
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+  }
+
+  return { rescuedFromChats, rescuedFromForms, skipped, failed };
+}
+
+/**
+ * Busca grupos de clientes duplicados usando 3 señales complementarias:
+ * 1. Teléfono equivalente junto con el mismo nombre, o junto con el mismo CPF
+ * 2. CPF idéntico (11 dígitos)
+ * 3. Nombres muy similares o idénticos sin acentos (respetando familiares en relaciones_clientes)
+ * El teléfono solo, con nombres distintos, no arma un grupo de fusión.
+ */
+export async function findSmartDuplicateGroups() {
+  let allClients = [];
+  let from = 0;
+  const step = 1000;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select('*')
+      .order('id', { ascending: true })
+      .range(from, from + step - 1);
+
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    allClients = allClients.concat(data);
+    if (data.length < step) break;
+    from += step;
+  }
+
+  const { data: relationsData, error: relError } = await supabase
+    .from('relaciones_clientes')
+    .select('cliente_id, cliente_relacionado_id');
+  if (relError) throw relError;
+
+  const relatedPairs = new Set();
+  (relationsData || []).forEach((r) => {
+    relatedPairs.add(`${r.cliente_id}-${r.cliente_relacionado_id}`);
+    relatedPairs.add(`${r.cliente_relacionado_id}-${r.cliente_id}`);
+  });
+
+  const n = allClients.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const reasonsByPair = new Map();
+  let skippedFamilyGroups = 0;
+
+  const find = (x) => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (i, j, reason) => {
+    const ri = find(i);
+    const rj = find(j);
+    if (ri !== rj) {
+      parent[rj] = ri;
+    }
+    const key = `${Math.min(ri, rj)}-${Math.max(ri, rj)}`;
+    if (!reasonsByPair.has(key)) reasonsByPair.set(key, new Set());
+    reasonsByPair.get(key).add(reason);
+  };
+
+  const byPhoneTail = new Map();
+  const byCpf = new Map();
+  const byNameToken = new Map();
+
+  for (let i = 0; i < n; i++) {
+    const c = allClients[i];
+    const phoneDigits = String(c.telefono || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 8) {
+      const tail = phoneDigits.slice(-8);
+      if (!byPhoneTail.has(tail)) byPhoneTail.set(tail, []);
+      byPhoneTail.get(tail).push(i);
+    }
+
+    const cpf = cleanCpfDigits(c.cpf);
+    if (cpf) {
+      if (!byCpf.has(cpf)) byCpf.set(cpf, []);
+      byCpf.get(cpf).push(i);
+    }
+
+    if (c.nombre && !isPlaceholderName(c.nombre)) {
+      const norm = normalizePersonName(c.nombre);
+      const tokens = norm.split(' ').filter(t => t.length >= 3);
+      for (const tok of tokens) {
+        const stem = tok.slice(0, 4);
+        if (!byNameToken.has(stem)) byNameToken.set(stem, []);
+        byNameToken.get(stem).push(i);
+      }
+    }
+  }
+
+  const areRelated = (i, j) => relatedPairs.has(`${allClients[i].id}-${allClients[j].id}`);
+
+  for (const idxs of byPhoneTail.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a], j = idxs[b];
+        if (!arePhonesEquivalent(allClients[i].telefono, allClients[j].telefono)) continue;
+        if (areRelated(i, j)) { skippedFamilyGroups++; continue; }
+        const cA = cleanCpfDigits(allClients[i].cpf), cB = cleanCpfDigits(allClients[j].cpf);
+        if (cA && cB && cA !== cB) continue;
+        const samePhoneCpf = Boolean(cA && cB && cA === cB);
+        const samePhoneName = isPlaceholderName(allClients[i].nombre)
+          || isPlaceholderName(allClients[j].nombre)
+          || comparePersonNames(allClients[i].nombre, allClients[j].nombre, { allowSingleTokenPartial: true }).same;
+        if (!samePhoneCpf && !samePhoneName) {
+          skippedFamilyGroups++;
+          continue;
+        }
+        union(i, j, samePhoneCpf ? 'Teléfono y CPF' : 'Teléfono y nombre');
+      }
+    }
+  }
+
+  for (const idxs of byCpf.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a], j = idxs[b];
+        if (areRelated(i, j)) continue;
+        union(i, j, 'Mismo CPF');
+      }
+    }
+  }
+
+  const checkedPairs = new Set();
+  for (const idxs of byNameToken.values()) {
+    if (idxs.length < 2 || idxs.length > 150) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const i = idxs[a], j = idxs[b];
+        const pairKey = i < j ? `${i}-${j}` : `${j}-${i}`;
+        if (checkedPairs.has(pairKey)) continue;
+        checkedPairs.add(pairKey);
+
+        if (areRelated(i, j)) continue;
+        const cA = cleanCpfDigits(allClients[i].cpf), cB = cleanCpfDigits(allClients[j].cpf);
+        if (cA && cB && cA !== cB) continue;
+
+        const cmp = comparePersonNames(allClients[i].nombre, allClients[j].nombre, { allowSingleTokenPartial: false });
+        if (cmp.same) {
+          union(i, j, 'Nombre similar');
+        }
+      }
+    }
+  }
+
+  const groupMap = new Map();
+  for (let i = 0; i < n; i++) {
+    const root = find(i);
+    if (!groupMap.has(root)) groupMap.set(root, []);
+    groupMap.get(root).push(allClients[i]);
+  }
+
+  const groups = [];
+  for (const [root, members] of groupMap.entries()) {
+    if (members.length < 2) continue;
+    let hasInternalRel = false;
+    for (let a = 0; a < members.length && !hasInternalRel; a++) {
+      for (let b = a + 1; b < members.length; b++) {
+        if (relatedPairs.has(`${members[a].id}-${members[b].id}`)) {
+          hasInternalRel = true;
+          break;
+        }
+      }
+    }
+    if (hasInternalRel) {
+      skippedFamilyGroups++;
+      continue;
+    }
+
+    const reasonSet = new Set();
+    for (const [k, rSet] of reasonsByPair.entries()) {
+      const [r1, r2] = k.split('-').map(Number);
+      if (find(r1) === root || find(r2) === root) {
+        rSet.forEach(r => reasonSet.add(r));
+      }
+    }
+
+    groups.push({
+      reason: [...reasonSet].join(' · ') || 'Duplicado detectado',
+      clients: members,
+    });
+  }
+
+  return { groups, skippedFamilyGroups };
 }

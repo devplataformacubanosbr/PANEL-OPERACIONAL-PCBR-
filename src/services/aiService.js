@@ -1,80 +1,75 @@
 /**
  * aiService.js
- * Servicio centralizado de IA — Groq API (compatible con OpenAI SDK).
+ * Servicio centralizado de IA. Todas las llamadas pasan por la Edge Function
+ * `ai-proxy`; la clave de Groq no viaja al navegador.
  *
- * Modelo texto/razonamiento : qwen/qwen3-27b
- * Modelo visión (documentos): meta-llama/llama-4-scout-17b-16e-instruct
- *   (Groq no ofrece Qwen vision, pero sí Llama 4 Scout con visión nativa)
- * Modelo visión (documentos): qwen/qwen3-27b
- *
- * Base URL: https://api.groq.com/openai/v1
- * Auth    : VITE_GROQ_API_ + KEY
+ * Texto / herramientas : openai/gpt-oss-120b
+ * Visión / OCR         : qwen/qwen3.8-27b
  */
 
 import { supabase } from '../supabaseClient';
 import { resizeImageToBase64 } from '../utils/canvasUtils';
 import { extractEntitiesRegex } from '../utils/entityParser';
+import {
+  hasCoreDocumentData,
+  mergeExtractedDocumentData,
+  normalizeExtractedDocumentData,
+  sanitizeClienteForAi,
+} from '../utils/aiExtractionNormalize';
+import {
+  describeDocumentForAssistant,
+  isPaymentDocument,
+  keepUsefulExtractedFields,
+  restrictExtractedDataByDocumentType,
+} from '../utils/documentExtractionPolicy';
 
-const GROQ_BASE_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const MODEL_TEXT = 'openai/gpt-oss-120b';   // Texto / razonamiento general
-const MODEL_VISION = 'qwen/qwen3.8-27b'; // Visión + OCR (Groq multimodal oficial)
+const MODEL_TEXT = 'openai/gpt-oss-120b';
+const MODEL_VISION = 'qwen/qwen3.8-27b';
 
-function getApiKey() {
-  return import.meta.env.VITE_GROQ_API_KEY || '';
+function extractMessageContent(message) {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content.trim();
+  if (Array.isArray(message.content)) {
+    return message.content.map((part) => part?.text || '').join('').trim();
+  }
+  return '';
+}
+
+async function invokeAiProxy(body) {
+  const { data, error } = await supabase.functions.invoke('ai-proxy', { body });
+  if (error) throw new Error(error.message || 'ai-proxy no respondió');
+  if (data?.error) throw new Error(data.error);
+  return data;
 }
 
 /**
- * Llamada directa a Groq API como fallback de alta resiliencia
+ * Llamada base al kernel de IA. Reintenta una vez si el proxy falla.
  */
-async function callGroqDirect(model, messages, temperature = 0.1, responseFormat = null) {
-  const key = getApiKey();
-  const body = {
+async function callGroq(model, messages, temperature = 0.1, responseFormat = null, reasoningEffort = null, extra = {}) {
+  const payload = {
     model,
     messages,
     temperature,
-    max_tokens: 4096
+    max_tokens: extra.max_tokens || 8192,
+    reasoning_format: 'hidden',
+    ...extra,
   };
-  if (responseFormat) body.response_format = responseFormat;
+  if (responseFormat) payload.response_format = responseFormat;
+  if (reasoningEffort) payload.reasoning_effort = reasoningEffort;
 
-  const res = await fetch(GROQ_BASE_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${key}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Groq Direct API Error (${res.status}): ${errText}`);
-  }
-
-  const data = await res.json();
-  return data?.choices?.[0]?.message?.content?.trim() || '';
-}
-
-/**
- * Llamada base a Groq (openai-compatible con fallback automático).
- */
-async function callGroq(model, messages, temperature = 0.1, responseFormat = null, reasoningEffort = null) {
-  try {
-    const payload = { model, messages, temperature, max_tokens: 8192 };
-    if (responseFormat) payload.response_format = responseFormat;
-    if (reasoningEffort) payload.reasoning_effort = reasoningEffort;
-
-    const { data, error } = await supabase.functions.invoke('ai-proxy', {
-      body: payload
-    });
-
-    if (!error && !data?.error && data?.choices?.[0]?.message?.content) {
-      return data.choices[0].message.content.trim();
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const data = await invokeAiProxy(payload);
+      const content = extractMessageContent(data?.choices?.[0]?.message);
+      if (content) return content;
+      lastError = new Error('La IA no devolvió contenido');
+    } catch (err) {
+      lastError = err;
+      console.warn('[aiService] ai-proxy falló:', err.message);
     }
-    return await callGroqDirect(model, messages, temperature, responseFormat);
-  } catch (err) {
-    console.warn("AI Kernel Gateway warning, usando canal directo:", err.message);
-    return await callGroqDirect(model, messages, temperature, responseFormat);
   }
+  throw lastError || new Error('No se pudo contactar al servicio de IA');
 }
 
 /** Limpia JSON que el modelo a veces envuelve en ```json ... ``` y remueve bloques <think> */
@@ -104,38 +99,31 @@ function cleanJson(raw) {
 /**
  * Extrae datos personales de la foto de un documento.
  */
-export async function analyzeDocumentImage(fileOrBase64, knownCustomFields = []) {
+export async function analyzeDocumentImage(fileOrBase64, knownCustomFields = [], sourceName = '') {
+  const fileName = sourceName || (typeof fileOrBase64 === 'object' && fileOrBase64?.name) || '';
   const base64 = await resizeImageToBase64(fileOrBase64, 1600, 0.90);
 
   let raw = '';
   try {
-    const { data, error } = await supabase.functions.invoke('ai-proxy', {
-      body: {
-        action: 'ANALYZE_IMMIGRATION_DOCUMENT',
-        imageBase64: base64,
-        knownCustomFields
-      }
+    const data = await invokeAiProxy({
+      action: 'ANALYZE_IMMIGRATION_DOCUMENT',
+      imageBase64: base64,
+      knownCustomFields
     });
-
-    if (!error && !data?.error && data?.choices?.[0]?.message?.content) {
-      raw = data.choices[0].message.content.trim();
-    }
+    raw = extractMessageContent(data?.choices?.[0]?.message);
   } catch (proxyErr) {
-    console.warn('[aiService] ai-proxy falló, usando canal directo Groq:', proxyErr.message);
+    console.warn('[aiService] ai-proxy OCR falló, reintentando con prompt local:', proxyErr.message);
   }
 
-  // Fallback directo a Groq si ai-proxy no devolvió respuesta válida
+  // Fallback por el mismo proxy si el kernel no devolvió respuesta válida
   if (!raw) {
-    const knownFieldsBlock = Array.isArray(knownCustomFields) && knownCustomFields.length > 0
-      ? `\nCAMPOS PERSONALIZADOS DISPONIBLES EN EL SISTEMA:\n${knownCustomFields.map(f => ` - ${f.identificador?.toUpperCase()} (${f.nombre_campo})`).join('\n')}\n`
-      : '';
-
     const directPrompt = `Eres un perito oficial y asistente de inteligencia artificial experto en procesamiento de documentos de identidad, migración y extranjería en Brasil (Policía Federal, Cartórios, CONARE).
-Analiza CUIDADOSAMENTE esta imagen de documento y extrae todos los datos disponibles con máxima precisión.
+Analiza esta imagen y extrae SOLO los datos que ese documento aporta a la ficha. No completes color de ojos, estatura, ocupación, trabajo, entrada a Brasil ni ningún otro campo que no esté impreso en este documento.
 
 REGLAS DE ORO (VERACIDAD Y RIGOR):
 1. CLASIFICACIÓN DEL DOCUMENTO:
-   - "TIPO_DOCUMENTO": "PASAPORTE", "CARNET_IDENTIDAD", "PROTOCOLO_REFUGIO", "RNM", "CPF", "COMPROBANTE_RESIDENCIA", "COMPROBANTE_PIX", "CERTIDAO_CASAMENTO", "CERTIDAO_NASCIMENTO", "CNH" u "OTRO".
+   - "TIPO_DOCUMENTO": "PASAPORTE", "CARNET_IDENTIDAD", "PROTOCOLO_REFUGIO", "RNM", "CPF", "COMPROBANTE_RESIDENCIA", "COMPROBANTE_PAGO", "CERTIDAO_CASAMENTO", "CERTIDAO_NASCIMENTO", "CNH" u "OTRO".
+   - Distingue residencia de pago. PIX, boleto, transferencia, recibo o comprobante de pago a la plataforma es COMPROBANTE_PAGO, no residencia y no tarjeta de CPF.
 2. PASAPORTES (ESPECIALMENTE CUBANO):
    - Lee con extrema precisión las 2 líneas MRZ al final de la página (P<CUB...):
      * Línea 1: P<CUB[APELLIDOS]<<[NOMBRES]... Extrae APELLIDOS y NOMBRES con total exactitud.
@@ -158,7 +146,11 @@ REGLAS DE ORO (VERACIDAD Y RIGOR):
    - "CPF": Si aparece en la tarjeta.
    - "NOMBRE_MADRE" y "NOMBRE_PADRE".
    - "FIRMA_BBOX": Recuadro de la firma manuscrita.
-6. COMPROBANTE DE RESIDENCIA (CUENTA DE LUZ, AGUA, GAS, INTERNET):
+6. COMPROBANTE DE PAGO (PIX, BOLETO, TRANSFERENCIA, RECIBO, PAGO A LA PLATAFORMA):
+   - Clasifícalo como COMPROBANTE_PAGO.
+   - No extraigas CPF, nombre, pasaporte, carnet, RNM, fechas ni dirección. Un número de CPF impreso en un pago no es el documento de identidad del cliente, sobre todo si el comprobante está incompleto, pendiente, cortado o sin autenticación.
+   - Deja esos campos en null.
+7. COMPROBANTE DE RESIDENCIA (CUENTA DE LUZ, AGUA, GAS, INTERNET):
    - "DIRECCION": Objeto JSON con:
      {
        "endereco": "Nombre de la calle/avenida/logradouro",
@@ -170,10 +162,11 @@ REGLAS DE ORO (VERACIDAD Y RIGOR):
        "cep": "00000-000"
      }
    - "NOMBRE_COMPLETO": Titular que figura en la factura.
-7. FORMATO DE FECHAS: Siempre estrictamente DD/MM/AAAA.
-8. CALIDAD DE IMAGEN (ANTI-FALSO REVISIÓN):
+8. CPF: extráelo solo de la tarjeta de CPF, o si está impreso como CPF de la persona en RNM, CNH, pasaporte o protocolo. Nunca lo tomes de un comprobante de pago, PIX, boleto o cuenta de servicios.
+9. FORMATO DE FECHAS: Siempre estrictamente DD/MM/AAAA.
+10. CALIDAD DE IMAGEN (ANTI-FALSO REVISIÓN):
    - "DOCUMENTO_BORROSO": true y "ILEGIBLE": true ÚNICAMENTE si no se puede leer ningún dato esencial de identificación. Si se lee el nombre, número de documento o dirección, pon false.
-${knownFieldsBlock}
+11. No devuelvas MRZ, nombres partidos, ni campos adicionales. CAMPOS_ADICIONALES debe ser {}.
 Devuelve ÚNICAMENTE un objeto JSON puro (sin markdown, sin bloques <think>) con:
 {
   "TIPO_DOCUMENTO": null,
@@ -204,7 +197,7 @@ Devuelve ÚNICAMENTE un objeto JSON puro (sin markdown, sin bloques <think>) con
   "CAMPOS_ADICIONALES": {}
 }`;
 
-    raw = await callGroqDirect(
+    raw = await callGroq(
       MODEL_VISION,
       [{
         role: 'user',
@@ -214,7 +207,8 @@ Devuelve ÚNICAMENTE un objeto JSON puro (sin markdown, sin bloques <think>) con
         ]
       }],
       0.1,
-      { type: "json_object" }
+      { type: "json_object" },
+      'none'
     );
   }
 
@@ -224,23 +218,16 @@ Devuelve ÚNICAMENTE un objeto JSON puro (sin markdown, sin bloques <think>) con
       ? parsed.CAMPOS_ADICIONALES
       : {};
     delete parsed.CAMPOS_ADICIONALES;
-    const merged = { ...parsed, ...adicionales };
-
-    // Si tenemos NOMBRES y APELLIDOS y no NOMBRE_COMPLETO, componer en orden natural
-    if (merged.NOMBRES && merged.APELLIDOS && (!merged.NOMBRE_COMPLETO || merged.NOMBRE_COMPLETO.startsWith(merged.APELLIDOS))) {
-      merged.NOMBRE_COMPLETO = `${merged.NOMBRES} ${merged.APELLIDOS}`.trim();
-    }
+    const merged = keepUsefulExtractedFields(
+      restrictExtractedDataByDocumentType(
+        normalizeExtractedDocumentData({ ...parsed, ...adicionales }),
+        fileName
+      ),
+      fileName
+    );
 
     // Un documento es borroso ÚNICAMENTE si no tiene datos mínimos de identidad o domicilio
-    const hasAnyId = Boolean(
-      (merged.NOMBRE_COMPLETO && String(merged.NOMBRE_COMPLETO).trim().length > 3) ||
-      merged.NUMERO_DOCUMENTO ||
-      merged.CPF ||
-      merged.CARNET_IDENTIDAD ||
-      merged.RNM ||
-      merged.NUMERO_REFUGIO ||
-      (merged.DIRECCION && (merged.DIRECCION.endereco || merged.DIRECCION.cidade))
-    );
+    const hasAnyId = hasCoreDocumentData(merged);
 
     const esBorroso = (parsed.DOCUMENTO_BORROSO === true || parsed.ILEGIBLE === true) && !hasAnyId;
     if (esBorroso) {
@@ -267,6 +254,35 @@ Devuelve ÚNICAMENTE un objeto JSON puro (sin markdown, sin bloques <think>) con
   }
 }
 
+/**
+ * Analiza una imagen o PDF. En PDFs lee la página 1 y, si no hay datos
+ * mínimos, intenta la página 2 (pasaporte / protocolo suelen venir detrás).
+ */
+export async function analyzeIncomingDocument(fileOrBlob, knownCustomFields = []) {
+  const name = String(fileOrBlob?.name || '').toLowerCase();
+  const type = String(fileOrBlob?.type || '').toLowerCase();
+  const isPdf = type === 'application/pdf' || name.endsWith('.pdf');
+  const sourceName = fileOrBlob?.name || '';
+
+  if (!isPdf) {
+    return analyzeDocumentImage(fileOrBlob, knownCustomFields, sourceName);
+  }
+
+  const { convertPdfPageToImageBase64 } = await import('./pdfToImage');
+  const first = await convertPdfPageToImageBase64(fileOrBlob, 1, 2.5);
+  const page1 = await analyzeDocumentImage(first.base64, knownCustomFields, sourceName);
+  if (isPaymentDocument(page1.TIPO_DOCUMENTO, sourceName) || hasCoreDocumentData(page1) || (first.totalPages || 1) < 2) {
+    return keepUsefulExtractedFields(restrictExtractedDataByDocumentType(page1, sourceName), sourceName);
+  }
+
+  const second = await convertPdfPageToImageBase64(fileOrBlob, 2, 2.5);
+  const page2 = await analyzeDocumentImage(second.base64, knownCustomFields, sourceName);
+  return keepUsefulExtractedFields(
+    restrictExtractedDataByDocumentType(mergeExtractedDocumentData(page1, page2), sourceName),
+    sourceName
+  );
+}
+
 // ──────────────────────────────────────────────────────────────
 // FUNCIÓN 1.1 — Localizar firma manuscrita en pasaporte o documento con IA
 // ──────────────────────────────────────────────────────────────
@@ -281,16 +297,17 @@ export async function detectSignatureBoundingBox(fileOrBase64) {
     const base64 = await resizeImageToBase64(fileOrBase64, 1400, 0.90);
 
     let raw = '';
-    const { data, error } = await supabase.functions.invoke('ai-proxy', {
-      body: {
+    try {
+      const data = await invokeAiProxy({
         action: 'DETECT_SIGNATURE_BBOX',
         imageBase64: base64
-      }
-    });
+      });
+      raw = extractMessageContent(data?.choices?.[0]?.message);
+    } catch (proxyErr) {
+      console.warn('[detectSignatureBoundingBox] kernel falló, reintento local:', proxyErr.message);
+    }
 
-    if (!error && !data?.error && data?.choices?.[0]?.message?.content) {
-      raw = data.choices[0].message.content.trim();
-    } else {
+    if (!raw) {
       const sigPrompt = `Eres un perito forense en caligrafía y documentos de identidad oficiales.
 Analiza esta imagen y localiza con precisión matemática las coordenadas del recuadro o zona donde se encuentra la FIRMA MANUSCRITA del titular.
 
@@ -302,6 +319,7 @@ REGLAS DE LOCALIZACIÓN:
    - Localiza el recuadro de firma manuscrita en el frente del documento.
 3. HOJA EN BLANCO O DOCUMENTO CON FIRMA SUELTA:
    - Localiza el rectángulo que encierra los trazos de la firma con 5% de margen.
+4. Si no ves trazos de firma, found debe ser false. No inventes un recuadro.
 
 Devuelve ÚNICAMENTE un JSON:
 {
@@ -314,7 +332,7 @@ Devuelve ÚNICAMENTE un JSON:
 Donde x, y, width y height son porcentajes flotantes del 0 al 100 respecto al ancho y alto total de la imagen.
 Si no hay firma visible, devuelve { "found": false, "x": null, "y": null, "width": null, "height": null }`;
 
-      raw = await callGroqDirect(
+      raw = await callGroq(
         MODEL_VISION,
         [{
           role: 'user',
@@ -324,7 +342,8 @@ Si no hay firma visible, devuelve { "found": false, "x": null, "y": null, "width
           ]
         }],
         0.1,
-        { type: "json_object" }
+        { type: "json_object" },
+        'none'
       );
     }
 
@@ -345,13 +364,13 @@ Si no hay firma visible, devuelve { "found": false, "x": null, "y": null, "width
     console.warn('[detectSignatureBoundingBox] Error detectando firma con IA:', err.message);
   }
 
-  // Fallback heurístico calibrado para Pasaporte Cubano estándar
+  // Sin detección fiable: el caller decide si usa un preset de pasaporte.
   return {
-    found: true,
-    x: 8.0,
-    y: 64.0,
-    width: 38.0,
-    height: 18.0,
+    found: false,
+    x: null,
+    y: null,
+    width: null,
+    height: null,
     fallback: true
   };
 }
@@ -390,32 +409,51 @@ export async function extractClientDataFromChatText(chatInput, knownCustomFields
 
   let raw = '';
   try {
-    const { data, error } = await supabase.functions.invoke('ai-proxy', {
-      body: {
-        action: 'EXTRACT_CHAT_ENTITIES',
-        chatText: formattedText,
-        knownCustomFields
-      }
+    const data = await invokeAiProxy({
+      action: 'EXTRACT_CHAT_ENTITIES',
+      chatText: formattedText,
+      knownCustomFields
     });
-
-    if (!error && !data?.error && data?.choices?.[0]?.message?.content) {
-      raw = data.choices[0].message.content.trim();
-    }
+    raw = extractMessageContent(data?.choices?.[0]?.message);
   } catch (err) {
-    console.warn('[aiService] Error en ai-proxy chat extraction, usando fallback directo:', err.message);
+    console.warn('[aiService] Error en ai-proxy chat extraction, reintentando por proxy:', err.message);
   }
 
   if (!raw) {
-    const chatPrompt = `Eres un asistente de IA para una agencia de inmigración en Brasil. Extrae entidades del cliente titular, documentos (CPF, RNM, Pasaporte), dirección en Brasil y familiares mencionados en esta conversación:\n"""\n${formattedText}\n"""\nDevuelve un JSON con: { "NOMBRE_COMPLETO": null, "CPF": null, "TELEFONO": null, "EMAIL": null, "NACIONALIDAD": null, "FECHA_NACIMIENTO": null, "SEXO": null, "ESTADO_CIVIL": null, "NUMERO_DOCUMENTO": null, "RNM": null, "CARNET_IDENTIDAD": null, "NUMERO_REFUGIO": null, "DIRECCION": { "endereco": null, "numero": null, "complemento": null, "bairro": null, "cidade": null, "estado": null, "cep": null }, "FAMILIARES_MENCIONADOS": [] }`;
+    const chatPrompt = `Eres un asistente de IA para una agencia de inmigración en Brasil. Extrae SOLO datos explícitos del cliente titular, documentos (CPF, RNM, Pasaporte), dirección en Brasil y familiares mencionados. Si un dato no aparece, usa null. No tomes el CPF de un comprobante de pago, PIX, boleto o transferencia, ni de un pago incompleto a la plataforma.\n"""\n${formattedText}\n"""\nDevuelve un JSON con: { "NOMBRE_COMPLETO": null, "CPF": null, "TELEFONO": null, "EMAIL": null, "NACIONALIDAD": null, "FECHA_NACIMIENTO": null, "SEXO": null, "ESTADO_CIVIL": null, "NUMERO_DOCUMENTO": null, "RNM": null, "CARNET_IDENTIDAD": null, "NUMERO_REFUGIO": null, "DIRECCION": { "endereco": null, "numero": null, "complemento": null, "bairro": null, "cidade": null, "estado": null, "cep": null }, "FAMILIARES_MENCIONADOS": [] }`;
     try {
-      raw = await callGroqDirect(MODEL_TEXT, [{ role: 'user', content: chatPrompt }], 0.1, { type: 'json_object' });
+      raw = await callGroq(MODEL_TEXT, [{ role: 'user', content: chatPrompt }], 0.1, { type: 'json_object' }, 'low');
     } catch  {}
   }
 
   const regexEntities = extractEntitiesRegex(formattedText);
 
   try {
-    const parsed = JSON.parse(cleanJson(raw));
+    const rawParsed = JSON.parse(cleanJson(raw));
+    // Normalizar por si ai-proxy devolvió estructura anidada { cliente, direccion, familiares }
+    const cli = rawParsed.cliente && typeof rawParsed.cliente === 'object' ? rawParsed.cliente : {};
+    const parsed = {
+      ...rawParsed,
+      NOMBRE_COMPLETO: rawParsed.NOMBRE_COMPLETO || cli.nombre_completo || cli.nombre || null,
+      CPF: rawParsed.CPF || cli.cpf || null,
+      TELEFONO: rawParsed.TELEFONO || cli.telefono || null,
+      EMAIL: rawParsed.EMAIL || cli.email || null,
+      NACIONALIDAD: rawParsed.NACIONALIDAD || cli.nacionalidad || null,
+      FECHA_NACIMIENTO: rawParsed.FECHA_NACIMIENTO || cli.fecha_nacimiento || null,
+      SEXO: rawParsed.SEXO || cli.sexo || null,
+      ESTADO_CIVIL: rawParsed.ESTADO_CIVIL || cli.estado_civil || null,
+      LUGAR_NACIMIENTO: rawParsed.LUGAR_NACIMIENTO || cli.lugar_nacimiento || null,
+      NUMERO_DOCUMENTO: rawParsed.NUMERO_DOCUMENTO || cli.numero_pasaporte || cli.pasaporte || null,
+      RNM: rawParsed.RNM || cli.rnm || null,
+      CARNET_IDENTIDAD: rawParsed.CARNET_IDENTIDAD || cli.carnet_identidad || null,
+      NUMERO_REFUGIO: rawParsed.NUMERO_REFUGIO || cli.numero_refugio || null,
+      NOMBRE_MADRE: rawParsed.NOMBRE_MADRE || cli.nombre_madre || null,
+      NOMBRE_PADRE: rawParsed.NOMBRE_PADRE || cli.nombre_padre || null,
+      DIRECCION: rawParsed.DIRECCION || rawParsed.direccion || null,
+      FAMILIARES_MENCIONADOS: Array.isArray(rawParsed.FAMILIARES_MENCIONADOS)
+        ? rawParsed.FAMILIARES_MENCIONADOS
+        : (Array.isArray(rawParsed.familiares) ? rawParsed.familiares : []),
+    };
 
     // Refuerzo híbrido: si la IA omitió algún campo que el validador regex detectó con certeza
     if (!parsed.CPF && regexEntities.cpfs.length > 0) {
@@ -439,7 +477,7 @@ export async function extractClientDataFromChatText(chatInput, knownCustomFields
       }
     }
 
-    return parsed;
+    return normalizeExtractedDocumentData(parsed);
   } catch (err) {
     console.warn('[aiService] Error parseando JSON de extracción de chat:', err, raw);
     // Si la IA falla, devolver al menos los datos detectados por regex
@@ -571,13 +609,22 @@ export async function chatWithClientContext(userMessage, chatHistory, supabaseCo
     clienteIdExcluir: supabaseContext?.cliente?.id,
   });
 
+  const safeContext = {
+    ...supabaseContext,
+    cliente: sanitizeClienteForAi(supabaseContext?.cliente),
+  };
+
+  const history = Array.isArray(chatHistory) ? [...chatHistory] : [];
+  const last = history[history.length - 1];
+  if (last?.role === 'user' && last?.content === userMessage) history.pop();
+
   const systemPrompt = `Eres un asistente inteligente para una agencia de gestión migratoria en Brasil.
 Tu objetivo es ayudar al agente a resolver dudas, redactar respuestas o analizar el caso de un cliente específico.
 
-A continuación, tienes TODO el contexto disponible sobre este cliente:
+A continuación, tienes el contexto disponible sobre este cliente:
 
 === DATOS DE LA BASE DE DATOS (Supabase) ===
-${JSON.stringify(supabaseContext, null, 2)}
+${JSON.stringify(safeContext, null, 2)}
 
 === HISTORIAL DE CRM / WHATSAPP ===
 ${crmContext}
@@ -589,12 +636,18 @@ ${formatSimilarCases(casosSimilares)}
 1. Responde a la pregunta o solicitud del usuario basándote ESTRICTAMENTE en la información anterior.
 2. Si te piden redactar un mensaje para el cliente, hazlo en el tono adecuado (profesional pero cercano, en español o portugués según corresponda), inspirándote en cómo se le habló al cliente en los casos parecidos si aplica.
 3. Si un caso parecido tiene una resolución útil para este cliente, mencionala explícitamente.
-4. Si la información no está en el contexto, di que no tienes esa información.
-5. Responde en texto claro, puedes usar markdown para formatear.`;
+4. Si la información no está en el contexto, di que no tienes esa información. No inventes estados, fechas, pagos ni documentos.
+5. Nunca reveles claves, contraseñas ni credenciales del portal.
+6. Si la lista de documentos está vacía, dilo claramente. Si el chat muestra adjuntos de imagen o PDF y Documentos está vacío, decí que el archivo llegó por WhatsApp pero todavía no figura en Documentos. No inventes archivos.
+7. Los audios y videos de WhatsApp se quedan en la conversación. No son documentos y no hay que registrarlos en Documentos.
+8. No uses tablas markdown ni IDs internos, salvo que te los pidan. Lista cada documento con nombre y estado, en líneas separadas.
+9. Si este cliente es un familiar, sus documentos pueden haber llegado por el chat de la persona vinculada. Responde solo con la lista de Documentos de esta ficha.
+10. Di qué es cada documento: pasaporte, carnet, CPF, protocolo, residencia o comprobante de pago. Usa tipo_documento y el nombre del archivo. Si tipo_documento es FOTO, COMPROBANTE, DOCUMENTO o DOCUMENTO DE WHATSAPP y el nombre no identifica el tipo, di que todavía no está clasificado. No adivines el tipo por el chat. Un comprobante de pago, PIX o transferencia, incluso incompleto o pendiente, no aporta el CPF del cliente.
+11. Responde en texto claro. Puedes usar **negrita** para resaltar datos.`;
 
   const messages = [
     { role: 'system', content: systemPrompt },
-    ...chatHistory, // Mensajes previos de la IA y el usuario
+    ...history,
     { role: 'user', content: userMessage }
   ];
 
@@ -718,17 +771,73 @@ Responde en español, de forma concisa (máx 3 oraciones). No uses markdown.`;
  * @param {string} name
  * @returns {Promise<Array>}
  */
+export async function searchRecentClientsMissingDocuments() {
+  try {
+    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const { data: clients, error } = await supabase
+      .from('clientes')
+      .select('id, nombre, creado_en, canal_adquisicion')
+      .gte('creado_en', since)
+      .order('creado_en', { ascending: false })
+      .limit(120);
+    if (error) throw error;
+
+    const ids = (clients || []).map((client) => client.id);
+    if (ids.length === 0) return [];
+
+    const [{ data: pending }, { data: operational }, { data: media }] = await Promise.all([
+      supabase.from('documentos_pendientes').select('cliente_id').in('cliente_id', ids),
+      supabase.from('documentos_operacionales').select('id_cliente').in('id_cliente', ids),
+      supabase.from('mensajes').select('cliente_id, media_type, media_name, media_url').in('cliente_id', ids).not('media_url', 'is', null),
+    ]);
+
+    const withDocs = new Set([
+      ...(pending || []).map((row) => String(row.cliente_id)),
+      ...(operational || []).map((row) => String(row.id_cliente)),
+    ]);
+    const chatFilesByClient = new Map();
+    for (const msg of media || []) {
+      const type = String(msg.media_type || '').toLowerCase();
+      if (!msg.media_url || type.startsWith('audio/') || type.startsWith('video/')) continue;
+      const key = String(msg.cliente_id);
+      chatFilesByClient.set(key, (chatFilesByClient.get(key) || 0) + 1);
+    }
+
+    const missing = [];
+    for (const client of clients || []) {
+      if (withDocs.has(String(client.id))) continue;
+      const chatFiles = chatFilesByClient.get(String(client.id)) || 0;
+      if (chatFiles === 0 && client.canal_adquisicion !== 'Familiar Vinculado') continue;
+      missing.push({
+        id: client.id,
+        nombre: client.nombre,
+        creado_en: client.creado_en,
+        canal: client.canal_adquisicion || null,
+        adjuntos_en_chat: chatFiles,
+      });
+      if (missing.length >= 15) break;
+    }
+    return missing;
+  } catch (err) {
+    console.error('Error buscando clientes sin documentos:', err);
+    return [];
+  }
+}
+
 export async function searchClientsByName(name) {
   try {
     if (!name || name.trim().length === 0) {
       return [];
     }
-    const { data, error } = await supabase
-      .from('clientes')
-      .select('*')
-      .ilike('nombre', `%${name}%`);
-    if (error) throw error;
-    return data || [];
+    const { searchClientes } = await import('./clientesService');
+    const rows = await searchClientes(name);
+    return (rows || []).slice(0, 12).map((row) => ({
+      id: row.id,
+      nombre: row.nombre,
+      cpf: row.cpf,
+      telefono: row.telefono,
+      email: row.email,
+    }));
   } catch (err) {
     console.error("Error searching clients by name:", err);
     return [];
@@ -764,23 +873,34 @@ export async function getOverallStats() {
       .select('*', { count: 'exact', head: true });
     if (err1) throw err1;
 
-    const { data: entries, error: err2 } = await supabase
+    const { count: totalTramites, error: err2 } = await supabase
       .from('entradas')
-      .select('estado_tramite');
+      .select('*', { count: 'exact', head: true });
     if (err2) throw err2;
 
-    const totalTramites = entries ? entries.length : 0;
     const breakdown = {};
-    if (entries) {
-      entries.forEach(entry => {
+    const pageSize = 1000;
+    for (let from = 0; from < (totalTramites || 0); from += pageSize) {
+      const { data: entries, error } = await supabase
+        .from('entradas')
+        .select('estado_tramite')
+        .range(from, from + pageSize - 1);
+      if (error) throw error;
+      (entries || []).forEach((entry) => {
         const status = entry.estado_tramite || 'desconocido';
         breakdown[status] = (breakdown[status] || 0) + 1;
       });
     }
 
+    const [{ count: docsOperacionales }, { count: docsPendientes }] = await Promise.all([
+      supabase.from('documentos_operacionales').select('*', { count: 'exact', head: true }),
+      supabase.from('documentos_pendientes').select('*', { count: 'exact', head: true }),
+    ]);
+
     return {
       totalClients: totalClientes || 0,
-      totalProcedures: totalTramites,
+      totalProcedures: totalTramites || 0,
+      totalDocuments: (docsOperacionales || 0) + (docsPendientes || 0),
       breakdown
     };
   } catch (err) {
@@ -834,14 +954,16 @@ export async function agentGetClienteDetails(clienteId) {
     getEntradas(clienteId).catch(() => []),
   ]);
   return {
-    cliente,
+    cliente: sanitizeClienteForAi(cliente),
     relaciones: (relaciones || []).map(r => ({
       id: r.id,
       tipo_relacion: r.tipo_relacion,
       otro: r.cliente_id === Number(clienteId) ? r.cliente_secundario : r.cliente_principal,
     })),
     documentos: (documentos || []).map(d => ({
-      id: d.id, nombre_archivo: d.nombre_archivo, tipo_documento: d.tipo_documento, estado: d.estado, creado_en: d.creado_en,
+      id: d.id,
+      ...describeDocumentForAssistant(d),
+      creado_en: d.creado_en,
     })),
     entradas: (entradas || []).map(e => ({
       id: e.id, servicio: e.servicio, estado_tramite: e.estado_tramite, valor: e.valor,
@@ -955,14 +1077,25 @@ const tools = [
   {
     type: 'function',
     function: {
+      name: 'searchRecentClientsMissingDocuments',
+      description: 'Lista clientes recientes que tienen datos o adjuntos de chat pero todavía no muestran archivos en Documentos. Úsala cuando pregunten por clientes nuevos sin documentos.',
+      parameters: {
+        type: 'object',
+        properties: {}
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'searchClientsByName',
-      description: 'Busca clientes por su nombre en la base de datos (búsqueda parcial).',
+      description: 'Busca clientes por nombre, CPF, teléfono o email. Úsala siempre antes de actuar sobre un cliente.',
       parameters: {
         type: 'object',
         properties: {
           name: {
             type: 'string',
-            description: 'El nombre o parte del nombre del cliente a buscar'
+            description: 'Nombre, CPF, teléfono o email del cliente'
           }
         },
         required: ['name']
@@ -984,7 +1117,7 @@ const tools = [
     type: 'function',
     function: {
       name: 'getOverallStats',
-      description: 'Obtiene estadísticas generales del sistema, incluyendo total de clientes y de trámites.',
+      description: 'Obtiene estadísticas generales del sistema: total de clientes, trámites y documentos registrados.',
       parameters: {
         type: 'object',
         properties: {}
@@ -1131,8 +1264,10 @@ const tools = [
  * @param {Array<{role: string, content: string}>} chatHistory
  * @returns {Promise<string>}
  */
-export async function chatWithTools(chatHistory, organizationName) {
-  const apiKey = getApiKey();
+export async function chatWithTools(chatHistory, organizationName, selectedClientId = null, depth = 0) {
+  if (depth > 6) {
+    return 'Llegué al límite de pasos de esta consulta. Reformulá el pedido con el cliente y la acción concretos.';
+  }
   let orgName = organizationName;
   if (!orgName) {
     try {
@@ -1156,9 +1291,18 @@ export async function chatWithTools(chatHistory, organizationName) {
 REGLA CRÍTICA: SOLO puedes hablar y actuar sobre los clientes, los trámites y el CRM de la empresa. Bajo NINGUNA circunstancia responderás preguntas generales, chistes, temas de cultura, programación, o cualquier cosa ajena a la empresa. Si el usuario te pregunta sobre temas ajenos, debes negarte educadamente y recordarle que tu única función es operar los datos internos de ${orgName}.
 REGLAS DE SEGURIDAD PARA ACCIONES:
 - Antes de mover un documento, editar un cliente o vincular dos clientes, usa searchClientsByName y/o agentGetClienteDetails para confirmar el ID correcto del cliente (y del documento, si aplica) -- nunca inventes un ID.
+- searchClientsByName también encuentra por CPF, teléfono o email, no solo por nombre.
 - Si el pedido es ambiguo (varios clientes con nombre parecido, o no está claro qué documento mover), pregunta antes de ejecutar nada.
 - No tienes ninguna herramienta para BORRAR nada (clientes, documentos, relaciones, trámites, pagos). Si te piden eliminar algo, explica que eso debe hacerse a mano en el panel por seguridad.
 - Después de ejecutar una acción, confirma en tu respuesta qué hiciste exactamente (qué se movió/cambió y hacia dónde).
+- Nunca pidas ni reveles claves del portal.
+- Si te preguntan por documentos de un cliente, usa agentGetClienteDetails y responde con la lista real. Esa consulta también recupera adjuntos del chat que todavía no estaban en Documentos. Si después de eso la lista sigue vacía, dilo: no inventes archivos.
+- Los audios y videos de WhatsApp no son documentos. No digas que hay que pasarlos a Documentos.
+- No uses tablas markdown ni IDs internos, salvo que te los pidan. Lista cada documento con nombre y estado.
+- Si preguntan qué clientes nuevos no tienen documentos, usa searchRecentClientsMissingDocuments. Esa lista incluye familiares recientes sin archivo en su propia ficha.
+- Lista documentos y clientes en líneas separadas. No uses tablas.
+- Di qué es cada documento. Si el tipo guardado es genérico y el nombre no lo identifica, di que todavía no está clasificado. No adivines el tipo. Un comprobante de pago, PIX o transferencia, incluso incompleto, no sirve para completar el CPF del cliente.
+${selectedClientId ? `- El operador está viendo ahora la ficha del cliente ID ${selectedClientId}. Si el pedido es sobre "este cliente", usa ese ID después de confirmarlo con agentGetClienteDetails.` : ''}
 REGLA MUY IMPORTANTE: Cuando menciones a un cliente específico, y especialmente si el usuario te pregunta por un cliente, DEBES incluir al final de tu respuesta una etiqueta especial con este formato exacto: [VIEW_CLIENT:ID_DEL_CLIENTE:NOMBRE_DEL_CLIENTE]. Por ejemplo, si hablas de Juan Pérez con ID 123, pon: [VIEW_CLIENT:123:Juan Pérez]. Esto permitirá que se genere un botón para que el usuario pueda abrir el perfil del cliente.
 Siempre responde de manera profesional y en español.`;
 
@@ -1168,29 +1312,20 @@ Siempre responde de manera profesional y en español.`;
   }
 
   try {
-    const response = await fetch(GROQ_BASE_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: MODEL_TEXT,
-        messages: messages,
-        temperature: 0.1,
-        tools: tools,
-        tool_choice: 'auto'
-      })
+    const data = await invokeAiProxy({
+      model: MODEL_TEXT,
+      messages: messages,
+      temperature: 0.1,
+      max_tokens: 4096,
+      tools: tools,
+      tool_choice: 'auto',
+      reasoning_effort: 'low',
+      reasoning_format: 'hidden',
     });
 
-    if (!response.ok) {
-      throw new Error(`Groq HTTP error: ${response.status}`);
-    }
-
-    const data = await response.json();
     const message = data.choices?.[0]?.message;
     if (!message) {
-      throw new Error("No response message from Groq");
+      throw new Error("No response message from AI proxy");
     }
 
     // Check if the model decides to call functions
@@ -1199,7 +1334,12 @@ Siempre responde de manera profesional y en español.`;
 
       for (const toolCall of message.tool_calls) {
         const functionName = toolCall.function.name;
-        const args = JSON.parse(toolCall.function.arguments || '{}');
+        let args = {};
+        try {
+          args = JSON.parse(toolCall.function.arguments || '{}');
+        } catch {
+          args = {};
+        }
         let result;
 
         // Cada tool corre en su propio try/catch: a diferencia de las 4 tools
@@ -1209,7 +1349,9 @@ Siempre responde de manera profesional y en español.`;
         // rompa todo el chat y se pierda el resto de la conversación con
         // tool calls (ver catch general más abajo, que descarta las tools).
         try {
-          if (functionName === 'searchClientsByName') {
+          if (functionName === 'searchRecentClientsMissingDocuments') {
+            result = await searchRecentClientsMissingDocuments();
+          } else if (functionName === 'searchClientsByName') {
             result = await searchClientsByName(args.name);
           } else if (functionName === 'countPendingProcedures') {
             result = await countPendingProcedures();
@@ -1248,19 +1390,13 @@ Siempre responde de manera profesional y en español.`;
         });
       }
 
-      // Recursive call to send the tool output back to Groq
-      return chatWithTools(messages, orgName);
+      return chatWithTools(messages, orgName, selectedClientId, depth + 1);
     }
 
-    return message.content || '';
+    const content = extractMessageContent(message);
+    return content || 'No pude armar una respuesta con los datos del panel. Probá de nuevo con el cliente o el documento concreto.';
   } catch (error) {
     console.error("Error in chatWithTools:", error);
-    // Fallback: standard chat response if tool calling is not supported or if Groq fails.
-    try {
-      return await chat(chatHistory);
-    } catch (fallbackError) {
-      console.error("Fallback chat failed:", fallbackError);
-      return "Lo siento, ocurrió un error y no puedo responder en este momento.";
-    }
+    return "Lo siento, ocurrió un error y no puedo responder en este momento.";
   }
 }

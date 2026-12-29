@@ -26,6 +26,9 @@ export default function ImportReviewStep({ clientRows, importing, result, onImpo
         <p className="m-0 text-lg font-semibold text-text-primary">
           {result.insertedCount} cliente{result.insertedCount === 1 ? "" : "s"} importado{result.insertedCount === 1 ? "" : "s"}
         </p>
+        {result.skippedCount > 0 && (
+          <p className="m-0 text-sm text-text-secondary">{result.skippedCount} fila(s) ya existían y no se duplicaron.</p>
+        )}
         {result.failedRows.length > 0 && (
           <>
             <p className="m-0 text-sm text-danger">{result.failedRows.length} fila(s) no se pudieron importar.</p>

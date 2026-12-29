@@ -153,7 +153,7 @@ export const AuthProvider = ({ children }) => {
     const callbackUrl = `${window.location.origin}${window.location.pathname}?google_callback=true`;
 
     const options = {
-      scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send',
+      scopes: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file',
       redirectTo: callbackUrl,
       skipBrowserRedirect: true,
       queryParams: {

@@ -24,6 +24,11 @@ export default function ClientViewHeader({
   portalLoading,
   onScanChat,
   isScanningChat,
+  onEstadoChange,
+  onToggleBot,
+  pendingDocsCount = 0,
+  relationsCount = 0,
+  openTramitesCount = 0,
 }) {
   const fieldsToRender = configCabecera || ['telefono', 'email'];
 
@@ -100,6 +105,42 @@ export default function ClientViewHeader({
                     <span><span style={{ color: 'var(--color-text-muted)' }}>{f.label}:</span> {f.value}</span>
                   </React.Fragment>
               ))}
+            {onEstadoChange && (
+              <>
+                <span>•</span>
+                <select
+                  className="form-input"
+                  value={client.estado_cliente || 'nuevo'}
+                  onChange={(e) => onEstadoChange(e.target.value)}
+                  style={{ fontSize: '0.75rem', padding: '0.15rem 0.4rem', minHeight: 'auto', width: 'auto', minWidth: '110px' }}
+                  title="Estado del cliente"
+                >
+                  <option value="nuevo">Nuevo</option>
+                  <option value="verificado">Verificado</option>
+                  <option value="inactivo">Inactivo</option>
+                  <option value="vip">VIP</option>
+                </select>
+              </>
+            )}
+            {onToggleBot && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={onToggleBot}
+                style={{
+                  padding: '0.15rem 0.5rem',
+                  fontSize: '0.7rem',
+                  color: client.bot_activo ? 'var(--color-success)' : 'var(--color-text-muted)',
+                  border: '1px solid var(--color-border)',
+                }}
+                title="Activar o pausar la respuesta automática de WhatsApp para este cliente"
+              >
+                Bot {client.bot_activo ? 'ON' : 'OFF'}
+              </button>
+            )}
+            {pendingDocsCount > 0 && <span style={{ color: 'var(--color-warning)' }}>{pendingDocsCount} doc. pendientes</span>}
+            {relationsCount > 0 && <span>{relationsCount} vínculos</span>}
+            {openTramitesCount > 0 && <span>{openTramitesCount} trámites abiertos</span>}
           </div>
         </div>
       </div>

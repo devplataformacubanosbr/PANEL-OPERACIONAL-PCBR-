@@ -3,16 +3,26 @@ import { Sparkles, X, ArrowRight, AlertTriangle, UserPlus, MoveRight, Search } f
 import toast from 'react-hot-toast';
 import { supabase } from '../supabaseClient';
 import { reassignDocument } from '../services/storageService';
-import { createCliente, insertRelacion } from '../services/clientesService';
-import { applyExtractedDataToClient } from '../services/clientExtractionService';
-import { normalizeDateToDDMMYYYY } from '../utils/dateFormatter';
-import { toIsoDate, FIXED_FIELDS_CATALOG } from './clientView.constants';
+import { insertRelacion } from '../services/clientesService';
+import {
+  applyExtractedDataToClient,
+  detectPersonMismatch,
+  findExistingClientInDb,
+  resolveOrCreateRelatedClient,
+} from '../services/clientExtractionService';
+import {
+  formatExtractedFieldValue,
+  isInternalExtractedKey,
+  keepUsefulExtractedFields,
+} from '../utils/documentExtractionPolicy';
 
 /**
  * Columnas reales de `clientes`. Los 13 campos migratorios (rnm, numero_pasaporte,
  * nombre_madre, etc.) ya NO están en FIXED_FIELDS_CATALOG — este Set los excluye
  * automáticamente, así que se leen/escriben desde campos_personalizados.
  */
+import { FIXED_FIELDS_CATALOG } from './clientView.constants';
+
 const FIXED_COLUMN_IDS = new Set(FIXED_FIELDS_CATALOG.map(f => f.id));
 
 const fieldMap = {
@@ -110,45 +120,21 @@ export default function ClientViewExtractionModal({
       return;
     }
 
-    const normalize = (name) => name?.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim() || '';
-    const currentName = normalize(cliente.nombre);
-    const extractedName = normalize(extractedData.NOMBRE_COMPLETO);
-
-    const cleanExtractedCpf = (extractedData.CPF || '').replace(/\D/g, '');
-    const cleanCurrentCpf = (cliente.cpf || '').replace(/\D/g, '');
-
-    // Heurística de diferencia de persona
-    const isDifferent = () => {
-      if (cleanExtractedCpf.length === 11 && cleanCurrentCpf.length === 11) {
-        if (cleanExtractedCpf === cleanCurrentCpf) return false;
-        return true;
-      }
-      if (!currentName || !extractedName) return false;
-      const w1 = currentName.split(/\s+/).filter(w => w.length > 2);
-      const w2 = extractedName.split(/\s+/).filter(w => w.length > 2);
-      if (w1.length === 0 || w2.length === 0) return false;
-      
-      const firstNamesMatch = w1[0] === w2[0];
-      const sharedWords = w1.filter(w => w2.includes(w)).length;
-      
-      return sharedWords === 0 || (sharedWords === 1 && !firstNamesMatch);
-    };
-
-    if (isDifferent()) {
-      // Es una persona distinta: buscar si ya existe en la base de datos
+    let active = true;
+    if (detectPersonMismatch(cliente, extractedData)) {
       const checkExists = async () => {
         try {
-          let query = supabase.from('clientes').select('id, nombre').neq('id', cliente.id);
-          
-          if (cleanExtractedCpf.length === 11) {
-            query = query.or(`cpf.eq.${cleanExtractedCpf},cpf.eq.${extractedData.CPF}`);
-          } else {
-            query = query.ilike('nombre', `%${extractedData.NOMBRE_COMPLETO}%`);
-          }
-
-          const { data } = await query.limit(1);
-          if (data && data.length > 0) {
-            setMismatchState({ show: true, type: 'EXISTS', matchedClient: data[0], isProcessing: false });
+          const existing = await findExistingClientInDb({
+            excludeClientId: cliente.id,
+            nombre: extractedData.NOMBRE_COMPLETO || '',
+            cpf: extractedData.CPF || '',
+            numero_pasaporte: extractedData.NUMERO_DOCUMENTO || extractedData.NUMERO_PASAPORTE || '',
+            carnet_identidad: extractedData.CARNET_IDENTIDAD || '',
+            rnm: extractedData.RNM || '',
+          });
+          if (!active) return;
+          if (existing) {
+            setMismatchState({ show: true, type: 'EXISTS', matchedClient: existing, isProcessing: false });
           } else {
             setMismatchState({ show: true, type: 'NEW', matchedClient: null, isProcessing: false });
           }
@@ -160,6 +146,8 @@ export default function ClientViewExtractionModal({
     } else {
       setMismatchState({ show: false, type: null, matchedClient: null, isProcessing: false });
     }
+
+    return () => { active = false; };
   }, [isOpen, extractedData, cliente]);
 
   const handleMoveToExisting = async () => {
@@ -204,58 +192,34 @@ export default function ClientViewExtractionModal({
     if (!uploadedDocRecord) return;
     setMismatchState(prev => ({ ...prev, isProcessing: true }));
     try {
-      const camposPersonalizados = {};
-      if (extractedData.RNM) camposPersonalizados.rnm = extractedData.RNM;
-      if (extractedData.CARNET_IDENTIDAD) camposPersonalizados.carnet_identidad = extractedData.CARNET_IDENTIDAD;
-      if (extractedData.NUMERO_DOCUMENTO) camposPersonalizados.numero_pasaporte = extractedData.NUMERO_DOCUMENTO;
-      if (extractedData.NUMERO_REFUGIO) camposPersonalizados.numero_refugio = extractedData.NUMERO_REFUGIO;
-      if (extractedData.NOMBRE_MADRE) camposPersonalizados.nombre_madre = extractedData.NOMBRE_MADRE;
-      if (extractedData.NOMBRE_PADRE) camposPersonalizados.nombre_padre = extractedData.NOMBRE_PADRE;
-
-      const newClientData = {
-        nombre: extractedData.NOMBRE_COMPLETO?.toUpperCase() || 'NUEVO CLIENTE',
-        cpf: extractedData.CPF || '',
-        nacionalidad: extractedData.NACIONALIDAD?.toUpperCase() || '',
-        fecha_nacimiento: extractedData.FECHA_NACIMIENTO ? toIsoDate(normalizeDateToDDMMYYYY(extractedData.FECHA_NACIMIENTO)) : null,
-        sexo: extractedData.SEXO?.toUpperCase() || '',
-        estado_cliente: 'nuevo',
-        canal_adquisicion: 'Familiar Vinculado',
-        ...(Object.keys(camposPersonalizados).length > 0 ? { campos_personalizados: camposPersonalizados } : {}),
-      };
-
-      const newClient = await createCliente(newClientData);
-      
-      // Crear relacionamiento con el cliente original
-      if (cliente && cliente.id) {
-        try {
-          await insertRelacion({
-            cliente_id: cliente.id,
-            cliente_relacionado_id: newClient.id,
-            tipo_relacion: 'Familiar',
-            descripcion: 'Familiar creado a partir de documento analizado'
-          });
-        } catch  {}
-      }
-
-      // Aplicar todos los datos extraídos (pasaporte, refugio, fechas, etc.) a la nueva ficha
-      await applyExtractedDataToClient({
-        targetClientId: newClient.id,
+      const { targetClient, isNewClient } = await resolveOrCreateRelatedClient({
+        currentCliente: cliente,
         extractedData,
-        skipIfAlreadyFilled: false
+      });
+
+      // Aplicar todos los datos extraídos (pasaporte, refugio, fechas, etc.) a la ficha
+      await applyExtractedDataToClient({
+        targetClientId: targetClient.id,
+        extractedData,
+        skipIfAlreadyFilled: !isNewClient
       });
       
       const tipo = extractedData.TIPO_DOCUMENTO || 'DOCUMENTO';
-      const newDocName = `${tipo.toUpperCase()} - ${newClient.nombre.toUpperCase()}`;
-      const { success, error } = await reassignDocument(uploadedDocRecord.id, newClient.id, newDocName);
+      const newDocName = `${tipo.toUpperCase()} - ${targetClient.nombre.toUpperCase()}`;
+      const { success, error } = await reassignDocument(uploadedDocRecord.id, targetClient.id, newDocName);
       if (success) {
-        toast.success(`Familiar "${newClient.nombre}" creado, vinculado, documento transferido y datos completados ✨`);
+        toast.success(
+          isNewClient
+            ? `Familiar "${targetClient.nombre}" creado, vinculado, documento transferido y datos completados ✨`
+            : `Documento transferido a "${targetClient.nombre}" y datos autocompletados ✨`
+        );
         onClose(true);
       } else {
-        toast.error('Cliente creado pero hubo un error al reasignar el documento: ' + error);
+        toast.error('Cliente vinculado pero hubo un error al reasignar el documento: ' + error);
       }
     } catch (err) {
       console.error(err);
-      toast.error('Error al crear el nuevo cliente familiar.');
+      toast.error('Error al crear o vincular el cliente familiar.');
       setMismatchState(prev => ({ ...prev, isProcessing: false }));
     }
   };
@@ -268,7 +232,10 @@ export default function ClientViewExtractionModal({
     onExtractedDataChange(newData);
   };
 
-  const hasExtractableFields = Object.keys(extractedData).some(k => k !== 'ILEGIBLE' && extractedData[k]);
+  const reviewData = keepUsefulExtractedFields(extractedData);
+  const hasExtractableFields = Object.entries(reviewData).some(([k, v]) => (
+    v && !isInternalExtractedKey(k) && formatExtractedFieldValue(v)
+  ));
 
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110, padding: '1rem' }}>
@@ -370,10 +337,10 @@ export default function ClientViewExtractionModal({
         )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.5rem', overflowY: 'auto', flex: 1, paddingRight: '0.5rem' }}>
-          {Object.entries(extractedData).map(([k, v]) => {
-            // NOMBRE_ARCHIVO no es un dato del cliente: lo agrega el propio código
-            // como nombre sugerido de archivo (ver AI_IGNORED_KEYS en useClientViewExtraction.js).
-            if (!v || k === 'ILEGIBLE' || k === 'TIPO_DOCUMENTO' || k === 'NOMBRE_ARCHIVO') return null;
+          {Object.entries(reviewData).map(([k, v]) => {
+            if (!v || isInternalExtractedKey(k)) return null;
+            const displayValue = formatExtractedFieldValue(v);
+            if (!displayValue) return null;
             const clientField = fieldMap[k];
             // Si la IA encontró un dato que no está en el mapeo fijo, se va a
             // guardar como campo dinámico nuevo (ver useClientViewExtraction) —
@@ -402,7 +369,7 @@ export default function ClientViewExtractionModal({
                   <input
                     className="form-input"
                     type="text"
-                    value={v || ''}
+                    value={displayValue}
                     onChange={(e) => onExtractedDataChange({ ...extractedData, [k]: e.target.value })}
                     style={{ fontSize: '0.875rem', fontWeight: 500, width: '100%', borderColor: 'transparent', background: 'var(--color-bg-canvas)' }}
                   />
@@ -415,7 +382,7 @@ export default function ClientViewExtractionModal({
                 {/* Existing Data */}
                 <div style={{ flex: 1, background: 'rgba(0,0,0,0.1)', padding: '0.75rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-border)', opacity: 0.7 }}>
                   <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', textTransform: 'uppercase', marginBottom: '4px', fontWeight: 500 }}>
-                    {clientField ? `Dato Actual (${clientField})` : (existingValue ? 'Dato Actual (campo personalizado)' : '✨ Se creará como campo nuevo')}
+                    {clientField ? `Dato Actual (${clientField})` : 'Dato Actual'}
                   </div>
                   <input
                     className="form-input"

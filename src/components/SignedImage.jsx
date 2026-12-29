@@ -5,8 +5,8 @@ import { useSignedUrl } from '../hooks/useSignedUrl';
  * Componente para mostrar imágenes desde el Storage privado usando Signed URLs.
  * Maneja automáticamente la obtención de la URL y los estados de carga/error.
  */
-export function SignedImage({ path, alt, className, style, onError, loading = "lazy" }) {
-  const { signedUrl, loading: isLoading, error } = useSignedUrl(path, 3600); // 1 hora de expiración
+export function SignedImage({ path, alt, className, style, onError, loading = "lazy", bucket = "documentos_operacionales" }) {
+  const { signedUrl, loading: isLoading, error } = useSignedUrl(path, 3600, bucket); // 1 hora de expiración
 
   if (isLoading) {
     return (

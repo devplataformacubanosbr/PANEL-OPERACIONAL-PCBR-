@@ -359,10 +359,10 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
     const isImage = !isPdf && (effectiveMime.startsWith('image/') || isImageFallback);
 
     const handleDownload = async () => {
-        if (!doc?.url_archivo) return;
+        if (!doc?.url_archivo && !currentStoragePath) return;
         setIsDownloading(true);
         try {
-            let filename = doc.nombre_archivo || 'documento';
+            let filename = currentName || doc?.nombre_archivo || 'documento';
             if (isPdf && !filename.toLowerCase().endsWith('.pdf')) filename += '.pdf';
             if (isImage && !filename.match(/\.(jpeg|jpg|gif|png|webp)$/i)) filename += '.jpg';
 
@@ -382,39 +382,33 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
                 return;
             }
 
-            if (downloadUrl.includes('supabase.co/storage/v1/object/public/')) {
-                const pubUrl = new URL(downloadUrl);
-                pubUrl.searchParams.set('download', filename);
-                const a = document.createElement('a');
-                a.href = pubUrl.toString();
-                a.download = filename;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                return;
-            }
-
-            const response = await fetch(downloadUrl);
-            if (!response.ok) throw new Error('Network response was not ok');
-            const blob = await response.blob();
+            const { downloadDocumentBlob } = await import('../services/storageService');
+            const blob = await downloadDocumentBlob({
+                ...doc,
+                url_archivo: currentStoragePath || doc.url_archivo,
+                nombre_archivo: currentName || doc.nombre_archivo,
+                tipo_contenido: currentMimeType || doc.tipo_contenido,
+            });
             const url = window.URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
             a.download = filename;
             document.body.appendChild(a);
             a.click();
-            window.URL.revokeObjectURL(url);
-            document.body.removeChild(a);
+            setTimeout(() => {
+                window.URL.revokeObjectURL(url);
+                a.remove();
+            }, 1000);
         } catch (err) {
             console.error('Download error:', err);
-            window.open(doc.url_archivo, '_blank');
+            toast.error('No se pudo descargar el archivo: ' + (err.message || 'Error'));
         } finally {
             setIsDownloading(false);
         }
     };
 
     const handlePrint = async () => {
-        if (!doc?.url_archivo) return;
+        if (!doc?.url_archivo && !currentStoragePath) return;
         setIsPrinting(true);
         try {
             let downloadUrl = currentUrl || doc.url_archivo;
@@ -424,8 +418,12 @@ export default function DocumentViewerModal({ document: doc, onClose, onAnalyze 
             if (scanEffect) {
                 blob = await applyScannedLookToDocument(downloadUrl, isPdf);
             } else {
-                const response = await fetch(downloadUrl);
-                blob = await response.blob();
+                const { downloadDocumentBlob } = await import('../services/storageService');
+                blob = await downloadDocumentBlob({
+                    ...doc,
+                    url_archivo: currentStoragePath || doc.url_archivo,
+                    tipo_contenido: currentMimeType || doc.tipo_contenido,
+                });
             }
             await printDocumentBlob(blob, currentName);
         } catch (err) {

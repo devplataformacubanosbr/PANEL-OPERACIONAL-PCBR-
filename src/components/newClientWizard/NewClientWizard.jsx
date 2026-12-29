@@ -7,9 +7,13 @@ import StepIndicator from "./StepIndicator";
 import StepPersonalData from "./StepPersonalData";
 import StepDocumentsAddress from "./StepDocumentsAddress";
 import StepTramite from "./StepTramite";
-import { analyzeDocumentImage, extractClientDataFromChatText } from "../../services/aiService";
-import { uploadDocument } from "../../services/storageService";
+import { analyzeIncomingDocument, extractClientDataFromChatText } from "../../services/aiService";
+import { uploadDocument, saveDocumentClassification } from "../../services/storageService";
+import { restrictExtractedDataByDocumentType } from "../../utils/documentExtractionPolicy";
 import { createCliente, updateCliente } from "../../services/clientesService";
+import { findExistingClientInDb } from "../../services/clientExtractionService";
+import { findSharedPhoneFamilyContacts } from "../../utils/contactUtils";
+import { normalizeDocCode } from "../../utils/personMatcher";
 import { createEntrada, getCatalogoTramites, getOperarios } from "../../services/tramitesService";
 import { getPipelines, getPipelineStages } from "../../services/pipelineService";
 
@@ -59,6 +63,8 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
 
   const [cepLoading, setCepLoading] = useState(false);
   const [uploadedFile, setUploadedFile] = useState(null);
+  const lastDocumentAnalysisRef = useRef(null);
+  const [documentSaved, setDocumentSaved] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -123,7 +129,11 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     if (cleanNumbers.length === 8) handleCepSearch(cleanNumbers);
   };
 
-  const applyAiExtractedToWizardForm = (aiData) => {
+  const applyAiExtractedToWizardForm = (rawAiData, sourceName = "") => {
+    const fromDocument = Boolean(rawAiData?.TIPO_DOCUMENTO || rawAiData?.tipo_documento);
+    const aiData = fromDocument
+      ? restrictExtractedDataByDocumentType(rawAiData, sourceName)
+      : rawAiData;
     if (!aiData || Object.keys(aiData).length === 0) return;
 
     let nuevosNombres = formData.nombres;
@@ -185,28 +195,46 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     }
   };
 
+  const persistWizardDocument = async (file, targetClientId) => {
+    if (!file || !targetClientId) return { ok: false, error: "Falta el archivo o el cliente." };
+    const { data, error } = await uploadDocument(file, targetClientId);
+    if (error || !data) {
+      return { ok: false, error: error || "No se pudo guardar el documento." };
+    }
+    setDocumentSaved(true);
+    if (lastDocumentAnalysisRef.current) {
+      await saveDocumentClassification(data, lastDocumentAnalysisRef.current).catch(() => {});
+    }
+    return { ok: true, data };
+  };
+
   const handleFileUpload = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
 
     setUploadedFile(file);
+    setDocumentSaved(false);
     setIsExtracting(true);
     const toastId = toast.loading("Analizando documento con IA...");
 
     try {
-      let fileOrBase64 = file;
-      if (file.type === "application/pdf") {
-        const { convertPdfPageToImageBase64 } = await import("../../services/pdfToImage");
-        ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(file));
-      }
-
-      const aiData = await analyzeDocumentImage(fileOrBase64);
+      const aiData = await analyzeIncomingDocument(file);
+      lastDocumentAnalysisRef.current = aiData && Object.keys(aiData).length > 0 ? aiData : null;
 
       if (aiData && Object.keys(aiData).length > 0) {
-        applyAiExtractedToWizardForm(aiData);
-        toast.success("¡Datos del documento autocompletados con éxito!", { id: toastId });
+        applyAiExtractedToWizardForm(aiData, file.name);
+        if (aiData.TIPO_DOCUMENTO === "COMPROBANTE_PAGO") {
+          toast.success("Comprobante de pago clasificado. No se tomó CPF ni datos de identidad.", { id: toastId });
+        } else {
+          toast.success("¡Datos del documento autocompletados con éxito!", { id: toastId });
+        }
       } else {
         toast.error("No se pudo extraer información útil.", { id: toastId });
+      }
+
+      if (clientId) {
+        const saved = await persistWizardDocument(file, clientId);
+        if (!saved.ok) toast.error(saved.error);
       }
     } catch (err) {
       console.error("Error analizando documento:", err);
@@ -224,12 +252,59 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
   const buildClientPayload = () => ({
     id_kommo: formData.id_kommo || null,
     nombre: fullName,
-    cpf: formData.cpf,
-    telefono: formData.telefono,
-    email: formData.email.toLowerCase(),
+    cpf: formData.cpf.trim() || null,
+    telefono: formData.telefono.trim() || null,
+    email: formData.email.trim() ? formData.email.trim().toLowerCase() : null,
     estado_cliente: "nuevo",
     ...(formData.carnet_identidad ? { campos_personalizados: { carnet_identidad: formData.carnet_identidad } } : {}),
   });
+
+  const confirmDuplicatesBeforeCreate = async () => {
+    if (formData.cpf.trim() || formData.email.trim() || formData.carnet_identidad.trim() || formData.telefono.trim()) {
+      const existing = await findExistingClientInDb({
+        nombre: fullName,
+        cpf: formData.cpf,
+        email: formData.email,
+        telefono: formData.telefono,
+        carnet_identidad: formData.carnet_identidad,
+        matchByPhone: true,
+      });
+      const sameCpf = formData.cpf.trim() && existing?.cpf && String(existing.cpf).replace(/\D/g, "") === formData.cpf.replace(/\D/g, "");
+      const sameEmail = formData.email.trim() && existing?.email && existing.email.trim().toLowerCase() === formData.email.trim().toLowerCase();
+      const storedCarnet = existing?.campos_personalizados?.carnet_identidad || existing?.carnet_identidad;
+      const sameCarnet = formData.carnet_identidad.trim() && storedCarnet && normalizeDocCode(storedCarnet) === normalizeDocCode(formData.carnet_identidad);
+      if (existing && (sameCpf || sameEmail || sameCarnet || existing.id)) {
+        const openExisting = window.confirm(
+          `Ya existe la ficha de ${existing.nombre || "otro cliente"} con el mismo documento, email o teléfono. ¿Abrir esa ficha en lugar de crear otra?`
+        );
+        if (openExisting) {
+          onClientCreated(existing);
+        } else {
+          setErrorMessage("Ese cliente ya existe. No se creó una ficha duplicada.");
+        }
+        return { ok: false, allowSharedPhone: false };
+      }
+    }
+
+    if (formData.telefono.trim()) {
+      const phoneHits = await findSharedPhoneFamilyContacts(
+        formData.telefono.trim(),
+        null,
+        formData.cpf,
+        fullName
+      );
+      const others = (phoneHits || []).filter((c) => c?.id);
+      if (others.length > 0) {
+        const names = others.map((c) => c.nombre || `#${c.id}`).join(", ");
+        const proceed = window.confirm(
+          `Hay ${others.length} ficha(s) con este teléfono (${names}). Puede ser un familiar. ¿Crear el cliente igual?`
+        );
+        if (!proceed) return { ok: false, allowSharedPhone: false };
+        return { ok: true, allowSharedPhone: true };
+      }
+    }
+    return { ok: true, allowSharedPhone: false };
+  };
 
   const handleCreateClient = async () => {
     markAllTouched();
@@ -241,14 +316,28 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     setErrorMessage("");
     const toastId = toast.loading("Creando cliente...");
     try {
-      const client = await createCliente(buildClientPayload());
+      const duplicateCheck = await confirmDuplicatesBeforeCreate();
+      if (!duplicateCheck.ok) {
+        toast.dismiss(toastId);
+        return null;
+      }
+      const client = await createCliente(buildClientPayload(), { allowSharedPhone: duplicateCheck.allowSharedPhone });
       setClientId(client.id);
+      if (uploadedFile) {
+        const saved = await persistWizardDocument(uploadedFile, client.id);
+        if (!saved.ok) {
+          toast.error("El cliente se creó, pero no se pudo guardar el documento: " + saved.error);
+        }
+      }
       toast.success(quick ? "Cliente creado" : "Cliente creado. Sigamos con los documentos.", { id: toastId });
       return client;
     } catch (err) {
       console.error("Error creating client:", err);
-      toast.error("No se pudo crear el cliente. Intentá nuevamente.", { id: toastId });
-      setErrorMessage("No se pudo crear el cliente. Intentá nuevamente.");
+      const duplicateMessage = err?.code === "DUPLICATE_CLIENT"
+        ? "Ese cliente ya existe. No se creó una ficha duplicada."
+        : "No se pudo crear el cliente. Intentá nuevamente.";
+      toast.error(duplicateMessage, { id: toastId });
+      setErrorMessage(duplicateMessage);
       return null;
     } finally {
       setLoading(false);
@@ -284,15 +373,11 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     setLoading(true);
     setErrorMessage("");
     try {
-      if (uploadedFile && clientId) {
+      if (uploadedFile && clientId && !documentSaved) {
         const toastId = toast.loading("Guardando documento...");
-        try {
-          await uploadDocument(uploadedFile, clientId);
-          toast.success("Documento guardado", { id: toastId });
-        } catch (uploadErr) {
-          console.error("Error uploading document:", uploadErr);
-          toast.error("No se pudo guardar el documento, pero podés seguir.", { id: toastId });
-        }
+        const saved = await persistWizardDocument(uploadedFile, clientId);
+        if (saved.ok) toast.success("Documento guardado", { id: toastId });
+        else toast.error("No se pudo guardar el documento, pero podés seguir: " + saved.error, { id: toastId });
       }
 
       await updateCliente(clientId, {
@@ -358,8 +443,12 @@ export default function NewClientWizard({ onClose, onClientCreated, mode = "full
     }
   };
 
-  const handleClose = () => {
+  const handleClose = async () => {
     if (loading) return;
+    if (clientId && uploadedFile && !documentSaved) {
+      const saved = await persistWizardDocument(uploadedFile, clientId);
+      if (!saved.ok) toast.error("El cliente quedó guardado, pero el documento no: " + saved.error);
+    }
     if (clientId && step > 1) {
       toast("Cliente guardado. Podés continuar más tarde desde su ficha.", { icon: "💾" });
     }

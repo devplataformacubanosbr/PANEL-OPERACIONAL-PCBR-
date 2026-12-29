@@ -14,13 +14,16 @@
  */
 
 import { supabase } from '../supabaseClient.js';
-import { analyzeDocumentImage, detectSignatureBoundingBox } from './aiService.js';
+import { analyzeIncomingDocument, detectSignatureBoundingBox } from './aiService.js';
+import { hasCoreDocumentData } from '../utils/aiExtractionNormalize.js';
 import { getCliente } from './clientesService.js';
-import { reassignDocument, uploadDocument } from './storageService.js';
-import { resolvePersonAndApplyData } from './clientExtractionService.js';
+import { reassignDocument, uploadDocument, downloadDocumentBlob, parseStorageLocation, saveDocumentClassification } from './storageService.js';
+import { resolvePersonAndApplyData, inFlightDocIds } from './clientExtractionService.js';
 import { convertPdfPageToImageBase64 } from './pdfToImage.js';
 import { processSignatureImage, PASSPORT_SIGNATURE_PRESETS } from '../utils/signatureExtractor.js';
-import { validateAndFormatCpf, validateAndFormatEmail, parseBrazilianAddress } from '../utils/entityParser.js';
+import { parseBrazilianAddress, extractEntitiesRegex } from '../utils/entityParser.js';
+import { quotePostgrestValue, buildCpfOrFilter } from '../utils/postgrestFilters.js';
+import { cleanCpfDigits } from '../utils/personMatcher.js';
 
 // ── 1. PROCESAR SIGUIENTE DOCUMENTO PENDIENTE DE WHATSAPP / KOMMO ───────────
 export async function processNextPendingDocument(options = {}, logCallback = () => {}) {
@@ -33,6 +36,7 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
       .eq('verificado', false)
       .not('nombre_archivo', 'ilike', '%BORROSO%')
       .not('nombre_archivo', 'ilike', '%ERROR%')
+      .not('nombre_archivo', 'ilike', '%HEIC%')
       .order('fecha_recepcion', { ascending: false })
       .limit(10);
 
@@ -41,8 +45,26 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
       return { success: false, message: 'No hay documentos pendientes sin organizar en la cola.' };
     }
 
-    // Filtrar candidatos analizables (ignorar audios)
+    const heicDoc = candidates.find((d) => {
+      const tc = (d.tipo_contenido || '').toLowerCase();
+      const n = (d.nombre_archivo || '').toLowerCase();
+      return tc.includes('heic') || tc.includes('heif') || n.endsWith('.heic') || n.endsWith('.heif');
+    });
+    if (heicDoc) {
+      const flaggedName = `⚠️ HEIC - ${heicDoc.nombre_archivo || 'Documento'}`;
+      await supabase.from('documentos_pendientes').update({ nombre_archivo: flaggedName }).eq('id', heicDoc.id);
+      return {
+        success: true,
+        action: 'flagged_unsupported',
+        docId: heicDoc.id,
+        clientId: heicDoc.cliente_id,
+        motivo: 'El archivo HEIC no se puede leer en el navegador. Pedir JPG o PNG.',
+      };
+    }
+
+    // Filtrar candidatos analizables (ignorar audios y docs ya en proceso en otra parte)
     const doc = candidates.find(d => {
+      if (inFlightDocIds.has(String(d.id))) return false;
       const tc = (d.tipo_contenido || '').toLowerCase();
       const n = (d.nombre_archivo || '').toLowerCase();
       if (tc.startsWith('audio/')) return false;
@@ -54,6 +76,7 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
     }
 
     currentDoc = doc;
+    inFlightDocIds.add(String(doc.id));
 
     logCallback({
       type: 'info',
@@ -65,31 +88,8 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
     const currentCliente = await getCliente(doc.cliente_id).catch(() => null);
     const clientName = currentCliente?.nombre || `Cliente #${doc.cliente_id}`;
 
-    // Descargar archivo: soportar URLs firmadas de WhatsApp/Kommo vía fetch directo con fallback a Storage
-    let blob = null;
-    if (doc.url_archivo && doc.url_archivo.startsWith('http')) {
-      try {
-        const resp = await fetch(doc.url_archivo);
-        if (resp.ok) {
-          blob = await resp.blob();
-        }
-      } catch (fErr) {
-        console.warn('[autonomousAgentService] Fetch directo falló, intentando Storage download:', fErr.message);
-      }
-    }
-
-    if (!blob) {
-      let path = doc.url_archivo;
-      if (path && path.startsWith('http')) {
-        const parts = path.split('/whatsapp_media/');
-        path = parts.length === 2 ? decodeURIComponent(parts[1].split('?')[0]) : null;
-      }
-      if (path) {
-        const { data: dlBlob, error: dlErr } = await supabase.storage.from('whatsapp_media').download(path);
-        if (!dlErr && dlBlob) blob = dlBlob;
-      }
-    }
-
+    // Descargar archivo usando helper unificado (resuelve bucket y evita URLs expiradas)
+    const blob = await downloadDocumentBlob(doc).catch(() => null);
     if (!blob) {
       throw new Error(`No se pudo descargar el archivo del documento #${doc.id}`);
     }
@@ -102,22 +102,19 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
     }
 
     // Analizar con IA de visión (reglas estrictas anti-alucinación)
-    const aiData = await analyzeDocumentImage(fileOrBase64);
-    if (!aiData) {
+    const fileForAi = new File(
+      [blob],
+      doc.nombre_archivo || (isPdf ? 'documento.pdf' : 'documento.jpg'),
+      { type: doc.tipo_contenido || blob.type || (isPdf ? 'application/pdf' : 'image/jpeg') }
+    );
+    const aiData = await analyzeIncomingDocument(fileForAi);
+    if (!aiData || Object.keys(aiData).length === 0) {
       throw new Error('La IA no devolvió datos estructurados para este documento.');
     }
 
     // Comprobar si la IA logró extraer datos esenciales de identificación
-    const hasCoreData = Boolean(
-      (aiData.NOMBRE_COMPLETO && String(aiData.NOMBRE_COMPLETO).trim().length > 3) ||
-      aiData.NUMERO_DOCUMENTO ||
-      aiData.CPF ||
-      aiData.CARNET_IDENTIDAD ||
-      aiData.RNM ||
-      aiData.NUMERO_REFUGIO ||
-      (aiData.DIRECCION && (aiData.DIRECCION.endereco || aiData.DIRECCION.cidade || aiData.DIRECCION.cep)) ||
-      (aiData.TIPO_DOCUMENTO && !['OTRO', 'DOCUMENTO'].includes(aiData.TIPO_DOCUMENTO.toUpperCase()))
-    );
+    const hasCoreData = hasCoreDocumentData(aiData) ||
+      Boolean(aiData.TIPO_DOCUMENTO && !['OTRO', 'DOCUMENTO'].includes(String(aiData.TIPO_DOCUMENTO).toUpperCase()));
 
     // Un documento va a REVISIÓN sólo si es genuinamente un sticker/meme/vacío sin ningún dato
     const isTrulyUnreadable = Boolean(aiData.DOCUMENTO_BORROSO && aiData.ILEGIBLE && !hasCoreData);
@@ -167,11 +164,32 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
 
     const tipoDoc = aiData.TIPO_DOCUMENTO || 'DOCUMENTO';
 
-    const { moved, targetClient, isNewClient } = await resolvePersonAndApplyData({
+    const { moved, targetClient, isNewClient, isBlurry, motivoIlegible } = await resolvePersonAndApplyData({
       currentCliente,
       extractedData: aiData,
+      detectFamilies: options.autoDetectFamilies !== false,
       moveDocument: (targetId, newName) => reassignDocument(doc.id, targetId, newName),
     });
+
+    if (isBlurry) {
+      const motivo = motivoIlegible || aiData.MOTIVO_ILEGIBLE || 'Imagen borrosa o sin nitidez suficiente';
+      const flaggedName = `⚠️ BORROSO - ${doc.nombre_archivo || 'Documento'}`;
+      await supabase.from('documentos_pendientes').update({ nombre_archivo: flaggedName }).eq('id', doc.id);
+      try {
+        await supabase.from('notificaciones_equipo').insert({
+          cliente_id: doc.cliente_id,
+          mensaje: `⚠️ Documento borroso recibido para ${clientName} (#${doc.cliente_id}): ${motivo}. Solicitar reenvío nítido.`
+        });
+      } catch  {}
+      return {
+        success: true,
+        action: 'flagged_blurry',
+        docId: doc.id,
+        clientId: doc.cliente_id,
+        clientName,
+        motivo,
+      };
+    }
 
     const finalClientId = targetClient?.id || currentCliente.id;
     const finalName = targetClient?.nombre || currentCliente.nombre || aiData.NOMBRE_COMPLETO || '';
@@ -184,11 +202,8 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
         clientName: finalName
       });
     } else {
-      const formattedName = `${tipoDoc.toUpperCase()} - ${finalName.toUpperCase()}`;
-      await supabase.from('documentos_pendientes').update({
-        nombre_archivo: formattedName,
-        verificado: true
-      }).eq('id', doc.id);
+      const classified = await saveDocumentClassification(doc, aiData, { verificado: true });
+      const formattedName = classified?.nombre_archivo || `${tipoDoc.toUpperCase()} - ${finalName.toUpperCase()}`;
 
       logCallback({
         type: 'success',
@@ -230,6 +245,7 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
       newFileName: formattedName,
       extractedData: aiData,
       signatureBase64: signatureRes?.signatureBase64 || null,
+      signatureExtracted: Boolean(signatureRes?.success && signatureRes?.signatureBase64),
       moved,
       isNewClient,
       targetClient: finalName
@@ -260,6 +276,10 @@ export async function processNextPendingDocument(options = {}, logCallback = () 
       error: err.message
     });
     return { success: false, error: err.message, docId: currentDoc?.id, clientId: currentDoc?.cliente_id };
+  } finally {
+    if (currentDoc?.id) {
+      inFlightDocIds.delete(String(currentDoc.id));
+    }
   }
 }
 
@@ -416,8 +436,114 @@ export async function autoExtractClientSignature(clientId, imageSource, clientNa
   }
 }
 
-// Cursor en memoria para no re-escanear siempre los mismos 10 clientes sin CPF
+// Cursor en memoria para no re-escanear siempre los mismos clientes
 let lastHarvestCursorId = null;
+let lastMediaRescueCursor = null;
+
+const buildMediaRescueQuery = (cursor) => {
+  let query = supabase
+    .from('mensajes')
+    .select('id, cliente_id, media_url, media_type, media_name, telefono, fecha_recepcion')
+    .not('media_url', 'is', null)
+    .neq('media_url', '')
+    .order('fecha_recepcion', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(15);
+
+  if (cursor?.fecha && cursor?.id) {
+    const ts = quotePostgrestValue(cursor.fecha);
+    const id = quotePostgrestValue(cursor.id);
+    query = query.or(`fecha_recepcion.lt.${ts},and(fecha_recepcion.eq.${ts},id.lt.${id})`);
+  }
+  return query;
+};
+
+// ── 2.5 RESCATAR DOCUMENTOS DE MENSAJES QUE NO LLEGARON A DOCUMENTACIÓN ─────
+export async function syncNextMissingMediaDocument(logCallback = () => {}) {
+  try {
+    let { data: msgs, error } = await buildMediaRescueQuery(lastMediaRescueCursor);
+    if (error) throw error;
+
+    if ((!msgs || msgs.length === 0) && lastMediaRescueCursor) {
+      lastMediaRescueCursor = null;
+      const retry = await buildMediaRescueQuery(null);
+      if (retry.error) throw retry.error;
+      msgs = retry.data;
+    }
+
+    if (!msgs || msgs.length === 0) {
+      return { success: false, message: 'Sin adjuntos pendientes de rescatar en mensajes.' };
+    }
+
+    for (const msg of msgs) {
+      lastMediaRescueCursor = { fecha: msg.fecha_recepcion, id: msg.id };
+      if (!msg.cliente_id || !msg.media_url) continue;
+      const mt = (msg.media_type || '').toLowerCase();
+      if (mt.startsWith('audio/') || mt.startsWith('video/')) continue;
+
+      const loc = parseStorageLocation(msg.media_url, 'whatsapp_media');
+      const [pendRes, opRes] = await Promise.all([
+        supabase.from('documentos_pendientes').select('id, url_archivo').eq('cliente_id', msg.cliente_id),
+        supabase.from('documentos_operacionales').select('id, url_archivo').eq('id_cliente', msg.cliente_id),
+      ]);
+
+      const alreadyExists = [...(pendRes.data || []), ...(opRes.data || [])].some(d => {
+        if (!d.url_archivo) return false;
+        if (d.url_archivo === msg.media_url) return true;
+        if (loc.path) {
+          const dLoc = parseStorageLocation(d.url_archivo, 'whatsapp_media');
+          if (dLoc.path && dLoc.path === loc.path) return true;
+        }
+        return false;
+      });
+      if (alreadyExists) continue;
+
+      let finalUrl = msg.media_url;
+      let finalType = msg.media_type || 'application/octet-stream';
+      const rawName = msg.media_name || `WhatsApp_${msg.id.slice(0, 8)}`;
+
+      // Si era URL externa (no Supabase Storage), descargar y subir a whatsapp_media
+      if (loc.isExternalHttp && msg.media_url.startsWith('http')) {
+        try {
+          const resp = await fetch(msg.media_url);
+          if (!resp.ok) continue;
+          const blob = await resp.blob();
+          finalType = resp.headers.get('content-type') || blob.type || finalType;
+          const safeName = `${msg.id}_${rawName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+          const { error: upErr } = await supabase.storage.from('whatsapp_media').upload(safeName, blob, { contentType: finalType, upsert: true });
+          if (upErr) continue;
+          const { data: signed } = await supabase.storage.from('whatsapp_media').createSignedUrl(safeName, 315360000);
+          finalUrl = signed?.signedUrl || safeName;
+        } catch {
+          continue;
+        }
+      }
+
+      const { error: insErr } = await supabase.from('documentos_pendientes').insert({
+        cliente_id: msg.cliente_id,
+        telefono: msg.telefono || null,
+        url_archivo: finalUrl,
+        nombre_archivo: rawName,
+        tipo_contenido: finalType,
+        origen: 'kommo',
+        verificado: false,
+      });
+
+      if (!insErr) {
+        logCallback({
+          type: 'success',
+          message: `📥 Documento rescatado del chat para Cliente #${msg.cliente_id}: "${rawName}" añadido a su documentación.`,
+          clientId: msg.cliente_id,
+        });
+        return { success: true, action: 'media_rescued', clientId: msg.cliente_id, fileName: rawName };
+      }
+    }
+
+    return { success: false, message: 'No faltaban documentos de mensajes en este lote.' };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
 
 // ── 3. RESCATAR Y VALIDAR DATOS DESDE CHATS DE WHATSAPP ─────────────────────
 export async function harvestNextClientChat(logCallback = () => {}) {
@@ -425,8 +551,8 @@ export async function harvestNextClientChat(logCallback = () => {}) {
     // Buscar lote de clientes con CPF vacío avanzando con cursor
     let query = supabase
       .from('clientes')
-      .select('id, nombre, cpf, email')
-      .or('cpf.is.null,cpf.eq.')
+      .select('id, nombre, cpf, email, direccion, ciudad, estado, estado_federal, campos_personalizados')
+      .or('cpf.is.null,cpf.eq.,email.is.null,email.eq.,direccion.is.null,direccion.eq.')
       .order('id', { ascending: false })
       .limit(10);
 
@@ -442,8 +568,8 @@ export async function harvestNextClientChat(logCallback = () => {}) {
       lastHarvestCursorId = null;
       const retry = await supabase
         .from('clientes')
-        .select('id, nombre, cpf, email')
-        .or('cpf.is.null,cpf.eq.')
+        .select('id, nombre, cpf, email, direccion, ciudad, estado, estado_federal, campos_personalizados')
+        .or('cpf.is.null,cpf.eq.,email.is.null,email.eq.,direccion.is.null,direccion.eq.')
         .order('id', { ascending: false })
         .limit(10);
       if (retry.error) throw retry.error;
@@ -459,36 +585,56 @@ export async function harvestNextClientChat(logCallback = () => {}) {
         .from('mensajes')
         .select('texto')
         .eq('cliente_id', client.id)
-        .limit(30);
+        .order('fecha_recepcion', { ascending: false })
+        .limit(50);
 
       if (mErr || !msgs || msgs.length === 0) continue;
 
-      const fullChat = msgs.map(m => m.texto || '').join('\n');
+      const texts = msgs.map(m => m.texto || '').filter(Boolean);
+      const fullChat = texts.join('\n');
+      const entities = extractEntitiesRegex(fullChat);
 
-      // 1. Buscar CPF con validación módulo 11
-      const cpfMatches = fullChat.match(/\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b/g) || [];
-      let validCpf = null;
-      for (const m of cpfMatches) {
-        const validated = validateAndFormatCpf(m);
-        if (validated) {
-          validCpf = validated;
-          break;
-        }
+      const validCpf = entities.cpfs[0] || null;
+      const validEmail = entities.emails[0] || null;
+
+      let address = null;
+      if (entities.ceps.length > 0) {
+        const addrLine = texts.find(t => entities.ceps.some(c => t.includes(c.replace('-', '')) || t.includes(c)));
+        if (addrLine) address = parseBrazilianAddress(addrLine);
       }
-
-      // 2. Buscar Email
-      const emailMatches = fullChat.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-      const validEmail = emailMatches.length > 0 ? validateAndFormatEmail(emailMatches[0]) : null;
-
-      // 3. Buscar Dirección (columna real en clientes es estado_federal, no estado)
-      const address = parseBrazilianAddress(fullChat);
+      if (!address) address = parseBrazilianAddress(fullChat);
 
       const updates = {};
-      if (validCpf && (!client.cpf || client.cpf.trim() === '')) updates.cpf = validCpf;
-      if (validEmail && (!client.email || client.email.trim() === '')) updates.email = validEmail;
-      if (address.cidade) updates.ciudad = address.cidade;
-      if (address.estado) updates.estado_federal = address.estado;
-      if (address.endereco) updates.direccion = `${address.endereco}, ${address.numero || 'S/N'}${address.cep ? ' - CEP ' + address.cep : ''}`;
+      if (validCpf && (!client.cpf || client.cpf.trim() === '')) {
+        const cpfFilter = buildCpfOrFilter(validCpf);
+        let conflict = null;
+        if (cpfFilter) {
+          const { data: cpfHits } = await supabase.from('clientes').select('id, cpf').or(cpfFilter).limit(5);
+          conflict = (cpfHits || []).find(row => String(row.id) !== String(client.id) && cleanCpfDigits(row.cpf) === cleanCpfDigits(validCpf));
+        }
+        if (!conflict) updates.cpf = validCpf;
+      }
+      if (validEmail && (!client.email || client.email.trim() === '')) {
+        const { data: emailHits } = await supabase.from('clientes').select('id, email').ilike('email', validEmail).limit(5);
+        const conflict = (emailHits || []).find(row => String(row.id) !== String(client.id) && String(row.email || '').trim().toLowerCase() === validEmail.toLowerCase());
+        if (!conflict) updates.email = validEmail;
+      }
+      if (address && (address.endereco || address.cep)) {
+        if (!client.direccion || client.direccion === '{}' || client.direccion === 'null') {
+          updates.direccion = JSON.stringify(address);
+        }
+        if (address.cidade && !client.ciudad) updates.ciudad = address.cidade.toUpperCase();
+        if (address.estado) {
+          if (!client.estado) updates.estado = address.estado.toUpperCase();
+          if (!client.estado_federal) updates.estado_federal = address.estado.toUpperCase();
+        }
+      }
+      if (entities.passaporte && !client.campos_personalizados?.numero_pasaporte) {
+        updates.campos_personalizados = {
+          ...(client.campos_personalizados || {}),
+          numero_pasaporte: entities.passaporte,
+        };
+      }
 
       if (Object.keys(updates).length > 0) {
         const { error: upErr } = await supabase.from('clientes').update(updates).eq('id', client.id);
@@ -499,7 +645,7 @@ export async function harvestNextClientChat(logCallback = () => {}) {
 
         logCallback({
           type: 'success',
-          message: `💬 Chat cosechado para ${client.nombre}: rescatado ${validCpf ? 'CPF ' + validCpf : ''} ${validEmail ? 'Email ' + validEmail : ''}`,
+          message: `💬 Chat cosechado para ${client.nombre}: rescatado ${updates.cpf ? 'CPF ' + updates.cpf : ''} ${updates.email ? 'Email ' + updates.email : ''} ${entities.passaporte ? 'Pasaporte ' + entities.passaporte : ''}`,
           clientId: client.id,
           clientName: client.nombre
         });
@@ -525,14 +671,19 @@ async function runAgentCycleInternal(settings = {}, logCallback = () => {}) {
   const {
     autoOrganizeDocs = true,
     autoExtractSignatures = true,
+    autoDetectFamilies = true,
     autoHarvestChats = true,
   } = settings;
 
   // 1. Intentar organizar documento pendiente
   if (autoOrganizeDocs) {
-    const docRes = await processNextPendingDocument({ autoExtractSignatures }, logCallback);
+    const docRes = await processNextPendingDocument({ autoExtractSignatures, autoDetectFamilies }, logCallback);
     if (docRes.success) return { task: 'document_organized', details: docRes };
     if (docRes.error) return { task: 'document_error', details: docRes };
+
+    // 1.5 Rescatar documentos adjuntos en mensajes que aún no están en documentación
+    const rescueRes = await syncNextMissingMediaDocument(logCallback);
+    if (rescueRes.success) return { task: 'media_rescued', details: rescueRes };
   }
 
   // 2. Intentar cosechar datos de chat
@@ -566,6 +717,7 @@ export async function getUpcomingQueue(limit = 8) {
       .eq('verificado', false)
       .not('nombre_archivo', 'ilike', '%BORROSO%')
       .not('nombre_archivo', 'ilike', '%ERROR%')
+      .not('nombre_archivo', 'ilike', '%HEIC%')
       .order('fecha_recepcion', { ascending: false })
       .limit(limit);
 

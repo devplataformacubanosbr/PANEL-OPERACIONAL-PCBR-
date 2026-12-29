@@ -92,6 +92,7 @@ serve(async (req) => {
     const formName = data.formName || 'Formulario Externo';
     let cliente_id = null;
     const respuestas: Record<string, any> = {};
+    const uploadedFiles: Array<{ url: string; label: string; name?: string; mimeType?: string }> = [];
 
     // Mapeo de los campos (incluyendo el cliente_id oculto)
     for (const field of data.fields) {
@@ -106,6 +107,17 @@ serve(async (req) => {
         // Manejo especial para FILE_UPLOAD (Tally envía un array de URLs)
         if (field.type === 'FILE_UPLOAD' && Array.isArray(field.value)) {
            respuestas[keyToUse] = field.value.map((f: any) => typeof f === 'object' ? f.url : f);
+           for (const f of field.value) {
+             const url = typeof f === 'object' ? f?.url : f;
+             if (url && typeof url === 'string' && url.startsWith('http')) {
+               uploadedFiles.push({
+                 url,
+                 label: keyToUse,
+                 name: typeof f === 'object' ? f?.name : undefined,
+                 mimeType: typeof f === 'object' ? f?.mimeType : undefined,
+               });
+             }
+           }
         } 
         // Manejo para checkbox o múltiple
         else if (Array.isArray(field.value)) {
@@ -142,6 +154,39 @@ serve(async (req) => {
     if (insertError) {
       console.error("Error inserting data into Supabase:", insertError);
       return new Response('Error saving form data', { status: 500 });
+    }
+
+    // Descargar archivos subidos en Tally hacia documentos_operacionales del cliente
+    for (const fileItem of uploadedFiles) {
+      try {
+        const fileRes = await fetch(fileItem.url);
+        if (!fileRes.ok) continue;
+        const blob = await fileRes.blob();
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const mimeType = fileItem.mimeType || fileRes.headers.get('content-type') || blob.type || 'application/octet-stream';
+        const rawExt = (fileItem.name || '').split('.').pop()?.toLowerCase() || (mimeType.split('/')[1] || 'bin').split(';')[0];
+        const ext = rawExt.replace(/[^a-z0-9]/g, '') || 'bin';
+        const storagePath = `${parsedClientId}/${Date.now()}_${Math.random().toString(36).slice(2)}.${ext}`;
+
+        const { error: upErr } = await supabaseClient.storage
+          .from('documentos_operacionales')
+          .upload(storagePath, bytes, { contentType: mimeType, upsert: false });
+        if (upErr) continue;
+
+        const docName = `${fileItem.label}${fileItem.name ? ' - ' + fileItem.name : ''}`.slice(0, 180);
+        await supabaseClient.from('documentos_operacionales').insert({
+          id_cliente: parsedClientId,
+          tipo_documento: mimeType.startsWith('image/') ? 'FOTO' : 'COMPROBANTE',
+          nombre_archivo: docName,
+          url_archivo: storagePath,
+          tamaño_bytes: bytes.byteLength,
+          tipo_contenido: mimeType,
+          subido_por: 'Tally Form',
+          estado: 'pendiente',
+        });
+      } catch (fErr) {
+        console.warn('[tally-webhook] Error descargando archivo adjunto de Tally:', fErr);
+      }
     }
 
     console.log(`Successfully saved form ${formName} for client ${parsedClientId}`);

@@ -1,5 +1,14 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
+import {
+  arePhonesEquivalent,
+  buildCpfOrFilter,
+  buildPhoneIlikeFilter,
+  CLIENT_IDENTITY_SELECT,
+  emailsMatch,
+  identityDocOrFilter,
+  readIdentityDoc,
+} from '../_shared/postgrestFilters.ts'
 
 const supabaseClient = createClient(
   Deno.env.get('SUPABASE_URL') ?? '',
@@ -133,28 +142,27 @@ serve(async (req) => {
             const bytes = new Uint8Array(arrayBuffer);
 
             const mimeType = fileRes.headers.get('content-type') || blob.type || 'application/octet-stream';
-            const hasExt = !!fileNameHint && /\.[a-zA-Z0-9]{2,5}$/.test(fileNameHint);
-            const ext = hasExt ? '' : `.${(mimeType.split('/')[1] || 'bin').split(';')[0]}`;
-            // Kommo repite el mismo file_name (p.ej. "image.jpg", "audio.ogg") en adjuntos
-            // de mensajes distintos. Sin el prefijo del id de mensaje, dos adjuntos con el
-            // mismo nombre terminaban en el mismo path de Storage y, con upsert:true, el
-            // segundo pisaba al primero: el mensaje viejo quedaba mostrando el archivo
-            // nuevo (parecía "repetido") y el archivo original se perdía.
-            const finalName = `${uniqueId}_${fileNameHint || `kommo_${Date.now()}`}${ext}`;
+            const rawHint = (fileNameHint || `kommo_${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+            const hasExt = /\.[a-zA-Z0-9]{2,5}$/.test(rawHint);
+            const ext = hasExt ? '' : `.${(mimeType.split('/')[1] || 'bin').split(';')[0].replace(/[^a-zA-Z0-9]/g, '') || 'bin'}`;
+            const finalName = `${uniqueId}_${rawHint}${ext}`;
 
             const { error: upErr } = await supabaseClient.storage
                 .from('whatsapp_media')
-                .upload(finalName, blob, { contentType: mimeType, upsert: true });
+                .upload(finalName, bytes, { contentType: mimeType, upsert: true });
             if (upErr) {
                 console.error('Error subiendo adjunto de Kommo a Storage:', upErr);
                 return empty;
             }
 
-            const { data: signed } = await supabaseClient.storage
+            const { data: signed, error: signErr } = await supabaseClient.storage
                 .from('whatsapp_media')
                 .createSignedUrl(finalName, 315360000); // ~10 años
+            if (signErr) {
+                console.warn('Error generando signedUrl para whatsapp_media, guardando path relativo:', signErr.message);
+            }
 
-            return { url: signed?.signedUrl || null, type: mimeType, name: finalName, bytes };
+            return { url: signed?.signedUrl || finalName, type: mimeType, name: finalName, bytes };
         } catch (err) {
             console.error('Error descargando adjunto de Kommo:', err);
             return empty;
@@ -174,7 +182,9 @@ serve(async (req) => {
         const base64 = uint8ToBase64(bytes);
         const prompt = `Eres un perito oficial y asistente de inteligencia artificial experto en procesamiento de documentos de identidad, migración y extranjería en Brasil (Policía Federal, Cartórios, CONARE).
 REGLAS DE CLASIFICACIÓN Y RIGOR:
-1. CLASIFICACIÓN: "tipo_documento" debe ser uno de: PASAPORTE, CARNET DE IDENTIDAD, PROTOCOLO DE REFUGIO, RNM, CPF, COMPROBANTE DE RESIDENCIA, COMPROBANTE PIX, CERTIDAO DE MATRIMONIO, CERTIDAO DE NACIMIENTO, OTRO.
+1. CLASIFICACIÓN: "tipo_documento" debe ser uno de: PASAPORTE, CARNET DE IDENTIDAD, PROTOCOLO DE REFUGIO, RNM, CPF, COMPROBANTE DE RESIDENCIA, COMPROBANTE DE PAGO, CERTIDAO DE MATRIMONIO, CERTIDAO DE NACIMIENTO, OTRO.
+   Distingue cada archivo. PIX, boleto, transferencia, recibo o pago a la plataforma es COMPROBANTE DE PAGO. No es residencia ni tarjeta de CPF.
+   Si es COMPROBANTE DE PAGO, deja nombre, cpf, pasaporte, carnet, rnm y fechas en null. Un CPF impreso en un pago, sobre todo si está incompleto o pendiente, no se extrae.
 2. PASAPORTES (MRZ): Lee las líneas MRZ (P<CUB...). En pasaportes cubanos, extrae nombre, apellidos, número de pasaporte y en la línea 2 del MRZ el carnet de identidad de 11 dígitos.
 3. PROTOCOLO DE REFUGIO / RNM: Extrae filiación (nombre_madre, nombre_padre), fecha de vencimiento y número de proceso/protocolo.
 4. CALIDAD DE IMAGEN (ANTI-FALSO BORROSO):
@@ -227,46 +237,277 @@ Devuelve ÚNICAMENTE un JSON:
         const json = await res.json();
         const content = json.choices?.[0]?.message?.content || '{}';
         const parsed = JSON.parse(content.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim());
+        const tipoRaw = String(parsed.tipo_documento || 'DOCUMENTO');
+        const tipoUpper = tipoRaw.toUpperCase();
+        const isPayment = !tipoUpper.includes('RESIDENCIA') && !tipoUpper.includes('REFUGIO') && !tipoUpper.includes('SISCONARE')
+            && ['PAGO', 'PAGAMENTO', 'PIX', 'BOLETO', 'TRANSFEREN', 'RECIBO'].some((token) => tipoUpper.includes(token));
+        const datos = { ...(parsed.datos_extraidos || {}) };
+        if (isPayment) {
+            for (const key of ['nombre', 'cpf', 'nacionalidad', 'fecha_nacimiento', 'numero_pasaporte', 'fecha_emision_pasaporte', 'fecha_vencimiento_pasaporte', 'carnet_identidad', 'rnm', 'numero_refugio', 'nombre_padre', 'nombre_madre', 'sexo']) {
+                datos[key] = null;
+            }
+        } else if (!['CPF', 'RNM', 'CNH', 'PASAPORTE', 'PROTOCOLO', 'REFUGIO'].some((token) => tipoUpper.includes(token))) {
+            datos.cpf = null;
+        }
         return {
-            tipo: parsed.tipo_documento || 'DOCUMENTO',
+            tipo: isPayment ? 'COMPROBANTE DE PAGO' : tipoRaw,
             borroso: parsed.borroso === true,
             motivo: parsed.motivo_borroso || null,
-            datos: parsed.datos_extraidos || {}
+            datos
         };
     };
 
-    const detectPersonMismatchCloud = (currentNombre: string | null, currentCpf: string | null, datos: Record<string, any>) => {
-        const cleanExtractedCpf = (datos.cpf || '').replace(/\D/g, '');
-        const cleanCurrentCpf = (currentCpf || '').replace(/\D/g, '');
-        if (cleanExtractedCpf.length === 11 && cleanCurrentCpf.length === 11) {
-            return cleanExtractedCpf !== cleanCurrentCpf;
+    const NAME_CONNECTORS = new Set(['de', 'del', 'la', 'las', 'los', 'da', 'das', 'do', 'dos', 'e', 'y']);
+    const PLACEHOLDER_EXACT = new Set([
+        'sin nombre', 'cliente', 'nuevo cliente', 'nuevo familiar', 'desconocido',
+        'desconocida', 'usuario', 'whatsapp', 'kommo', 'contacto', 'lead',
+        'no name', 'unknown', 's/n', 'na', 'n/a', 'none', 'null', 'test'
+    ]);
+
+    const normalizePersonNameCloud = (name: string | null | undefined): string => {
+        if (!name) return '';
+        return String(name)
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[.,;:/\\\-_()[\]{}"'`]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    };
+
+    const isPlaceholderNameCloud = (name: string | null | undefined): boolean => {
+        const norm = normalizePersonNameCloud(name);
+        if (!norm || norm.length < 2) return true;
+        if (PLACEHOLDER_EXACT.has(norm)) return true;
+        const letters = norm.replace(/[^a-z]/g, '');
+        const digits = norm.replace(/\D/g, '');
+        if (letters.length < 2) return true;
+        if (digits.length >= 6 && letters.length <= 4) return true;
+        if (/^(cliente|contacto|whatsapp|usuario|lead)\s*\d*$/.test(norm)) return true;
+        return false;
+    };
+
+    const tokenizePersonNameCloud = (name: string | null | undefined, keepSingle = false): string[] => {
+        const norm = normalizePersonNameCloud(name);
+        if (!norm) return [];
+        const filtered = norm.split(' ').filter((t: string) => t && !NAME_CONNECTORS.has(t));
+        return keepSingle ? filtered : filtered.filter((t: string) => t.length >= 2);
+    };
+
+    const cleanCpfDigitsCloud = (val: any): string => {
+        const d = String(val || '').replace(/\D/g, '');
+        return d.length === 11 ? d : '';
+    };
+
+    const formatCpfCloud = (raw: any): string | null => {
+        const digits = cleanCpfDigitsCloud(raw);
+        if (!digits || /^(\d)\1{10}$/.test(digits)) return null;
+        let sum = 0;
+        for (let i = 0; i < 9; i++) sum += parseInt(digits.charAt(i), 10) * (10 - i);
+        let rem = (sum * 10) % 11;
+        if (rem >= 10) rem = 0;
+        if (rem !== parseInt(digits.charAt(9), 10)) return null;
+        sum = 0;
+        for (let i = 0; i < 10; i++) sum += parseInt(digits.charAt(i), 10) * (11 - i);
+        rem = (sum * 10) % 11;
+        if (rem >= 10) rem = 0;
+        if (rem !== parseInt(digits.charAt(10), 10)) return null;
+        return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9, 11)}`;
+    };
+
+    const normalizeDocCodeCloud = (val: any): string =>
+        val ? String(val).trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+
+    const levenshteinCloud = (a: string, b: string): number => {
+        if (a === b) return 0;
+        const m = a.length, n = b.length;
+        const prev = Array.from({ length: n + 1 }, (_, j) => j);
+        const curr = new Array(n + 1);
+        for (let i = 1; i <= m; i++) {
+            curr[0] = i;
+            for (let j = 1; j <= n; j++) {
+                curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            }
+            for (let j = 0; j <= n; j++) prev[j] = curr[j];
         }
-        const n1 = (currentNombre || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-        const n2 = (datos.nombre || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-        if (!n1 || !n2) return false;
-        const w1 = n1.split(/\s+/).filter((w: string) => w.length > 2);
-        const w2 = n2.split(/\s+/).filter((w: string) => w.length > 2);
-        if (w1.length === 0 || w2.length === 0) return false;
-        const firstNamesMatch = w1[0] === w2[0];
-        const sharedWords = w1.filter((w: string) => w2.includes(w)).length;
-        return sharedWords === 0 || (sharedWords === 1 && !firstNamesMatch);
+        return prev[n];
+    };
+
+    const isGenderPairCloud = (a: string, b: string): boolean => {
+        if (a.length === b.length && a.length >= 4 && a.slice(0, -1) === b.slice(0, -1)) {
+            const ends = new Set([a.slice(-1), b.slice(-1)]);
+            if (ends.has('a') && ends.has('o')) return true;
+        }
+        const s = a.length < b.length ? a : b;
+        const l = a.length < b.length ? b : a;
+        return l.length === s.length + 1 && l === `${s}a` && s.length >= 4;
+    };
+
+    const phoneticKeyCloud = (t: string): string =>
+        t.replace(/ph/g, 'f').replace(/qu/g, 'k').replace(/z/g, 's').replace(/y/g, 'i').replace(/v/g, 'b').replace(/(.)\1+/g, '$1');
+
+    const areNameTokensEqualCloud = (a: string, b: string, allowInitial = false): boolean => {
+        if (!a || !b) return false;
+        if (a === b) return true;
+        if ((a === 'miguel' && b === 'miquel') || (a === 'miquel' && b === 'miguel')) return true;
+        if (allowInitial) {
+            if (a.length === 1 && b.length >= 3 && b.startsWith(a)) return true;
+            if (b.length === 1 && a.length >= 3 && a.startsWith(b)) return true;
+        }
+        if (a.length < 2 || b.length < 2 || isGenderPairCloud(a, b)) return false;
+        if (phoneticKeyCloud(a) === phoneticKeyCloud(b) && Math.min(a.length, b.length) >= 3) return true;
+        const minLen = Math.min(a.length, b.length);
+        const maxDist = minLen >= 8 ? 2 : minLen >= 4 ? 1 : 0;
+        return maxDist > 0 && levenshteinCloud(a, b) <= maxDist;
+    };
+
+    const comparePersonNamesCloud = (nameA: string | null | undefined, nameB: string | null | undefined, allowSingleTokenPartial = false): { same: boolean; score: number } => {
+        const nA = normalizePersonNameCloud(nameA);
+        const nB = normalizePersonNameCloud(nameB);
+        if (!nA || !nB) return { same: false, score: 0 };
+        if (nA === nB) return { same: true, score: 1 };
+
+        const tA = tokenizePersonNameCloud(nameA, true);
+        const tB = tokenizePersonNameCloud(nameB, true);
+        const mA = tA.filter((t) => t.length >= 2);
+        const mB = tB.filter((t) => t.length >= 2);
+        if (mA.length === 0 || mB.length === 0) return { same: false, score: 0 };
+
+        const shorter = tA.length <= tB.length ? tA : tB;
+        const longer = tA.length <= tB.length ? tB : tA;
+        const used = new Set<number>();
+        let matched = 0;
+        for (const sTok of shorter) {
+            const idx = longer.findIndex((lTok, j) => !used.has(j) && areNameTokensEqualCloud(sTok, lTok, true));
+            if (idx !== -1) {
+                used.add(idx);
+                matched++;
+            }
+        }
+
+        if (tA.length === 1 || tB.length === 1) {
+            if (!allowSingleTokenPartial) return { same: false, score: 0 };
+            const s = tA.length === 1 ? tA[0] : tB[0];
+            const multi = tA.length === 1 ? tB : tA;
+            const ok = multi.some((t) => areNameTokensEqualCloud(s, t) || (s.length >= 4 && t.startsWith(s)));
+            return { same: ok, score: ok ? 0.75 : 0 };
+        }
+
+        const covShorter = matched / shorter.length;
+        const covLonger = matched / longer.length;
+        const firstMatch = areNameTokensEqualCloud(tA[0], tB[0], true);
+        if (matched === shorter.length && matched >= 2) return { same: true, score: 0.85 + 0.15 * covLonger };
+        if (shorter.length >= 3 && matched >= 2 && (firstMatch || covShorter >= 0.75)) return { same: true, score: 0.75 + 0.2 * covShorter };
+        return { same: false, score: covShorter * 0.5 };
+    };
+
+    const NON_IDENTITY_TYPES = ['RESIDENCIA', 'DOMICILIO', 'PIX', 'PAGO', 'FATURA', 'FACTURA', 'COMPROBANTE', 'COMPROVANTE', 'RECIBO', 'FORMULARIO', 'OTRO'];
+
+    const detectPersonMismatchCloud = (
+        currentClient: { nombre?: string | null; cpf?: string | null; numero_pasaporte?: string | null; carnet_identidad?: string | null; rnm?: string | null; campos_personalizados?: Record<string, any> | null },
+        datos: Record<string, any>,
+        tipoDoc: string
+    ): boolean => {
+        const upperType = String(tipoDoc || '').toUpperCase();
+        if (!upperType.includes('SISCONARE') && !upperType.includes('REFUGIO') && NON_IDENTITY_TYPES.some((t) => upperType.includes(t))) {
+            return false;
+        }
+        const extCpf = cleanCpfDigitsCloud(datos.cpf);
+        const curCpf = cleanCpfDigitsCloud(currentClient.cpf);
+        if (extCpf && curCpf) return extCpf !== curCpf;
+
+        const extPas = normalizeDocCodeCloud(datos.numero_pasaporte);
+        if (extPas && extPas === normalizeDocCodeCloud(readIdentityDoc(currentClient, 'numero_pasaporte'))) return false;
+        const extCi = normalizeDocCodeCloud(datos.carnet_identidad);
+        if (extCi && extCi === normalizeDocCodeCloud(readIdentityDoc(currentClient, 'carnet_identidad'))) return false;
+        const extRnm = normalizeDocCodeCloud(datos.rnm);
+        if (extRnm && extRnm === normalizeDocCodeCloud(readIdentityDoc(currentClient, 'rnm'))) return false;
+
+        if (isPlaceholderNameCloud(currentClient.nombre)) return false;
+        if (!datos.nombre || isPlaceholderNameCloud(datos.nombre)) return false;
+
+        return !comparePersonNamesCloud(currentClient.nombre, datos.nombre, true).same;
     };
 
     const resolveOrCreateRelatedClientCloud = async (supabaseAdmin: any, currentClienteId: number, datos: Record<string, any>) => {
-        const cleanCpf = (datos.cpf || '').replace(/\D/g, '');
-        let targetId: number | null = null;
-        if (cleanCpf.length === 11) {
-            const { data } = await supabaseAdmin.from('clientes').select('id').neq('id', currentClienteId).or(`cpf.eq.${cleanCpf},cpf.eq.${datos.cpf}`).limit(1);
-            if (data && data.length > 0) targetId = data[0].id;
+        const cleanCpf = cleanCpfDigitsCloud(datos.cpf);
+        const formattedCpf = formatCpfCloud(datos.cpf) || (datos.cpf || '');
+        const cleanPas = normalizeDocCodeCloud(datos.numero_pasaporte);
+        const cleanCi = normalizeDocCodeCloud(datos.carnet_identidad);
+        const cleanRnm = normalizeDocCodeCloud(datos.rnm);
+
+        const candidates: any[] = [];
+        const seen = new Set<number>();
+        const addCands = (rows: any[] | null) => {
+            for (const r of rows || []) {
+                if (r && r.id !== currentClienteId && !seen.has(r.id)) {
+                    seen.add(r.id);
+                    candidates.push(r);
+                }
+            }
+        };
+
+        if (cleanCpf) {
+            const cpfFilter = buildCpfOrFilter(cleanCpf);
+            if (cpfFilter) {
+                const { data } = await supabaseAdmin.from('clientes').select(CLIENT_IDENTITY_SELECT).neq('id', currentClienteId).or(cpfFilter).limit(10);
+                addCands(data);
+            }
         }
-        if (!targetId && datos.nombre) {
-            const { data } = await supabaseAdmin.from('clientes').select('id').neq('id', currentClienteId).ilike('nombre', `%${datos.nombre}%`).limit(1);
-            if (data && data.length > 0) targetId = data[0].id;
+
+        const docFilter = identityDocOrFilter({ numero_pasaporte: cleanPas, carnet_identidad: cleanCi, rnm: cleanRnm });
+        if (docFilter) {
+            const { data } = await supabaseAdmin.from('clientes').select(CLIENT_IDENTITY_SELECT).neq('id', currentClienteId).or(docFilter).limit(10);
+            addCands(data);
+        }
+
+        if (datos.nombre && !isPlaceholderNameCloud(datos.nombre)) {
+            const stems = [...new Set(
+                tokenizePersonNameCloud(datos.nombre)
+                    .flatMap((tok) => tok.match(/[a-z]{3,}/g) || [])
+                    .map((r) => r.slice(0, Math.min(r.length, 5)))
+            )].slice(0, 4);
+            if (stems.length > 0) {
+                const { data } = await supabaseAdmin
+                    .from('clientes')
+                    .select(CLIENT_IDENTITY_SELECT)
+                    .neq('id', currentClienteId)
+                    .or(stems.map((s) => `nombre.ilike.%${s}%`).join(','))
+                    .limit(100);
+                addCands(data);
+            }
+        }
+
+        let targetId: number | null = null;
+        if (cleanCpf) {
+            const hit = candidates.find((c) => cleanCpfDigitsCloud(c.cpf) === cleanCpf);
+            if (hit) targetId = hit.id;
         }
         if (!targetId) {
+            for (const c of candidates) {
+                if (cleanPas && normalizeDocCodeCloud(readIdentityDoc(c, 'numero_pasaporte')) === cleanPas) { targetId = c.id; break; }
+                if (cleanCi && normalizeDocCodeCloud(readIdentityDoc(c, 'carnet_identidad')) === cleanCi) { targetId = c.id; break; }
+                if (cleanRnm && normalizeDocCodeCloud(readIdentityDoc(c, 'rnm')) === cleanRnm) { targetId = c.id; break; }
+            }
+        }
+        if (!targetId && datos.nombre && !isPlaceholderNameCloud(datos.nombre)) {
+            let bestScore = 0;
+            for (const c of candidates) {
+                if (isPlaceholderNameCloud(c.nombre)) continue;
+                const candCpf = cleanCpfDigitsCloud(c.cpf);
+                if (cleanCpf && candCpf && candCpf !== cleanCpf) continue;
+                const cmp = comparePersonNamesCloud(c.nombre, datos.nombre, false);
+                if (cmp.same && cmp.score > bestScore) {
+                    bestScore = cmp.score;
+                    targetId = c.id;
+                }
+            }
+        }
+
+        if (!targetId) {
             const { data: newClient } = await supabaseAdmin.from('clientes').insert({
-                nombre: (datos.nombre || 'NUEVO FAMILIAR').toUpperCase(),
-                cpf: datos.cpf || '',
+                nombre: (datos.nombre || 'NUEVO FAMILIAR').trim().toUpperCase(),
+                cpf: formattedCpf || null,
                 nacionalidad: (datos.nacionalidad || '').toUpperCase(),
                 estado_cliente: 'nuevo',
                 canal_adquisicion: 'Familiar Vinculado'
@@ -313,12 +554,19 @@ Devuelve ÚNICAMENTE un JSON:
 
         for (const [key, val] of Object.entries(datos)) {
             if (!val || typeof val !== 'string') continue;
-            const strVal = String(val).trim().toUpperCase();
+            let strVal = String(val).trim().toUpperCase();
             if (!strVal) continue;
+
+            if (key === 'cpf') {
+                const fmtCpf = formatCpfCloud(strVal);
+                if (fmtCpf) strVal = fmtCpf;
+            }
 
             if (directCols.has(key)) {
                 const currentVal = clientRow[key];
-                if (currentVal === null || currentVal === undefined || String(currentVal).trim() === '') {
+                const isEmpty = currentVal === null || currentVal === undefined || String(currentVal).trim() === '';
+                const replacePlaceholder = key === 'nombre' && isPlaceholderNameCloud(currentVal) && !isPlaceholderNameCloud(strVal);
+                if (isEmpty || replacePlaceholder) {
                     updates[key] = strVal;
                 }
             } else if (migrationFields.has(key) || key.startsWith('custom_')) {
@@ -347,12 +595,18 @@ Devuelve ÚNICAMENTE un JSON:
     // primero — id más chico), no necesariamente el titular del trámite.
     const resolvePrincipalClientByPhone = async (telefono: string | null, fallbackClientId: number | null): Promise<number | null> => {
         if (!telefono) return fallbackClientId;
-        const { data: matches } = await supabaseClient.from('clientes')
-            .select('id')
-            .eq('telefono', telefono)
-            .order('id', { ascending: true })
-            .limit(1);
-        return matches?.[0]?.id ?? fallbackClientId;
+        const digits = String(telefono).replace(/\D/g, '');
+        if (digits.length < 8) return fallbackClientId;
+        const phoneFilter = buildPhoneIlikeFilter(digits);
+        const { data: matches } = phoneFilter
+            ? await supabaseClient.from('clientes')
+                .select('id, telefono')
+                .or(phoneFilter)
+                .order('id', { ascending: true })
+                .limit(20)
+            : { data: [] };
+        const match = (matches || []).find((m: any) => arePhonesEquivalent(m.telefono, telefono));
+        return match?.id ?? fallbackClientId;
     };
 
     // Trae y guarda (sin duplicar) las notas de texto de un lead de Kommo en
@@ -437,21 +691,122 @@ Devuelve ÚNICAMENTE un JSON:
 
         let existingClient: any = null;
 
-        const { data: byKommoId } = await supabaseClient.from('clientes')
-            .select('id, campos_personalizados')
+        const { data: byKommoRows, error: byKommoError } = await supabaseClient.from('clientes')
+            .select(CLIENT_IDENTITY_SELECT)
             .eq('id_kommo', data.id.toString())
-            .single();
+            .order('id', { ascending: true })
+            .limit(1);
 
-        if (byKommoId) {
-            existingClient = byKommoId;
+        if (byKommoError) {
+            console.error('[kommo-webhook] No se pudo buscar la ficha por id_kommo:', byKommoError.message);
+            return null;
+        }
+
+        if (byKommoRows && byKommoRows.length > 0) {
+            existingClient = byKommoRows[0];
         } else if (identifierValue) {
             const idMapping = mappings.find(m => m.is_identifier && m.kommo_entity === 'contacts');
-            if (idMapping) {
-                const { data: byFixed } = await supabaseClient.from('clientes')
-                    .select('id, campos_personalizados')
+            if (idMapping?.local_field === 'telefono') {
+                const phoneFilter = buildPhoneIlikeFilter(identifierValue);
+                if (phoneFilter) {
+                    const { data: phoneCands, error: phoneError } = await supabaseClient.from('clientes')
+                        .select(CLIENT_IDENTITY_SELECT)
+                        .or(phoneFilter)
+                        .order('id', { ascending: true })
+                        .limit(20);
+                    if (phoneError) {
+                        console.error('[kommo-webhook] No se pudo buscar la ficha por teléfono:', phoneError.message);
+                        return null;
+                    }
+                    existingClient = (phoneCands || []).find((c: any) => {
+                        if (!arePhonesEquivalent(c.telefono, identifierValue)) return false;
+                        const namesCompatible = isPlaceholderNameCloud(c.nombre)
+                            || isPlaceholderNameCloud(fixedUpdates.nombre)
+                            || comparePersonNamesCloud(c.nombre, fixedUpdates.nombre, true).same;
+                        const kommoConflict = c.id_kommo && c.id_kommo !== String(data.id);
+                        return namesCompatible && !kommoConflict;
+                    }) || null;
+                }
+            } else if (idMapping) {
+                const { data: byFixedRows, error: byFixedError } = await supabaseClient.from('clientes')
+                    .select(CLIENT_IDENTITY_SELECT)
                     .eq(idMapping.local_field, identifierValue)
-                    .single();
-                if (byFixed) existingClient = byFixed;
+                    .order('id', { ascending: true })
+                    .limit(1);
+                if (byFixedError) {
+                    console.error('[kommo-webhook] No se pudo buscar la ficha por identificador:', byFixedError.message);
+                    return null;
+                }
+                existingClient = byFixedRows?.[0] || null;
+            }
+        }
+
+        // Deduplicación adicional antes de insertar cliente nuevo desde Kommo:
+        // buscar por CPF normalizado, teléfono equivalente o email para no multiplicar fichas.
+        if (!existingClient) {
+            const cleanCpf = cleanCpfDigitsCloud(fixedUpdates.cpf);
+            const cpfFilter = buildCpfOrFilter(cleanCpf);
+            if (cpfFilter) {
+                const { data: byCpf, error: cpfError } = await supabaseClient.from('clientes')
+                    .select(CLIENT_IDENTITY_SELECT)
+                    .or(cpfFilter)
+                    .order('id', { ascending: true })
+                    .limit(1);
+                if (cpfError) {
+                    console.error('[kommo-webhook] No se pudo buscar la ficha por CPF:', cpfError.message);
+                    return null;
+                }
+                if (byCpf && byCpf.length > 0) existingClient = byCpf[0];
+            }
+        }
+
+        if (!existingClient && fixedUpdates.telefono) {
+            const phoneFilter = buildPhoneIlikeFilter(fixedUpdates.telefono);
+            if (phoneFilter) {
+                const { data: phoneCands, error: phoneError } = await supabaseClient.from('clientes')
+                    .select(CLIENT_IDENTITY_SELECT)
+                    .or(phoneFilter)
+                    .order('id', { ascending: true })
+                    .limit(20);
+                if (phoneError) {
+                    console.error('[kommo-webhook] No se pudo buscar la ficha por teléfono:', phoneError.message);
+                    return null;
+                }
+                // Un mismo WhatsApp puede pertenecer a varios familiares: solo
+                // reutilizar la ficha si el nombre es compatible o placeholder,
+                // y si esa ficha no está ya ligada a otro contacto de Kommo.
+                existingClient = (phoneCands || []).find((c: any) => {
+                    if (!arePhonesEquivalent(c.telefono, fixedUpdates.telefono)) return false;
+                    const namesCompatible = isPlaceholderNameCloud(c.nombre)
+                        || isPlaceholderNameCloud(fixedUpdates.nombre)
+                        || comparePersonNamesCloud(c.nombre, fixedUpdates.nombre, true).same;
+                    const kommoConflict = c.id_kommo && c.id_kommo !== String(data.id);
+                    const cpfConflict = cleanCpfDigitsCloud(c.cpf) && cleanCpfDigitsCloud(fixedUpdates.cpf)
+                        && cleanCpfDigitsCloud(c.cpf) !== cleanCpfDigitsCloud(fixedUpdates.cpf);
+                    return namesCompatible && !kommoConflict && !cpfConflict;
+                }) || null;
+            }
+        }
+
+        if (!existingClient && fixedUpdates.email) {
+            const incomingEmail = String(fixedUpdates.email).trim();
+            const { data: byEmail, error: emailError } = await supabaseClient.from('clientes')
+                .select(CLIENT_IDENTITY_SELECT)
+                .ilike('email', incomingEmail)
+                .limit(5);
+            if (emailError) {
+                console.error('[kommo-webhook] No se pudo buscar la ficha por email:', emailError.message);
+                return null;
+            }
+            existingClient = (byEmail || []).find((c: any) => emailsMatch(c.email, incomingEmail)) || null;
+        }
+
+        // No pisar un nombre completo ya verificado por documentos con un apodo corto de Kommo
+        if (existingClient && existingClient.nombre && !isPlaceholderNameCloud(existingClient.nombre) && fixedUpdates.nombre) {
+            const curTokens = tokenizePersonNameCloud(existingClient.nombre);
+            const newTokens = tokenizePersonNameCloud(fixedUpdates.nombre);
+            if (isPlaceholderNameCloud(fixedUpdates.nombre) || (curTokens.length > newTokens.length && comparePersonNamesCloud(existingClient.nombre, fixedUpdates.nombre, true).same)) {
+                delete fixedUpdates.nombre;
             }
         }
 
@@ -463,7 +818,25 @@ Devuelve ÚNICAMENTE un JSON:
             await supabaseClient.from('clientes').update(fixedUpdates).eq('id', existingClient.id);
             return existingClient.id;
         } else {
-            const { data: newClient } = await supabaseClient.from('clientes').insert(fixedUpdates).select('id').single();
+            const { data: newClient, error: insertError } = await supabaseClient.from('clientes').insert(fixedUpdates).select('id').single();
+            if (insertError) {
+                console.error('[kommo-webhook] No se pudo crear la ficha:', insertError.message);
+                return null;
+            }
+            // Dos webhooks del mismo contacto pueden pasar la búsqueda a la vez.
+            // Si ya quedó una ficha más vieja con este id_kommo, se descarta la recién creada.
+            const { data: sameKommoRows } = await supabaseClient.from('clientes')
+                .select('id')
+                .eq('id_kommo', data.id.toString())
+                .order('id', { ascending: true })
+                .limit(5);
+            if (sameKommoRows && sameKommoRows.length > 1 && newClient?.id && sameKommoRows[0].id !== newClient.id) {
+                const { error: discardError } = await supabaseClient.from('clientes').delete().eq('id', newClient.id);
+                if (discardError) {
+                    console.error('[kommo-webhook] No se pudo descartar la ficha repetida:', discardError.message);
+                }
+                return sameKommoRows[0].id;
+            }
             return newClient?.id ?? null;
         }
     };
@@ -749,13 +1122,16 @@ Devuelve ÚNICAMENTE un JSON:
             let msgTelefono: string | null = null;
 
             if (contactId) {
-                const { data: byContact } = await supabaseClient.from('clientes')
+                const { data: byContactRows, error: byContactError } = await supabaseClient.from('clientes')
                     .select('id, telefono')
                     .eq('id_kommo', contactId.toString())
-                    .maybeSingle();
-                if (byContact) {
-                    msgClientId = byContact.id;
-                    msgTelefono = byContact.telefono;
+                    .order('id', { ascending: true })
+                    .limit(1);
+                if (byContactError) {
+                    console.error('[kommo-webhook] No se pudo buscar el cliente del mensaje:', byContactError.message);
+                } else if (byContactRows && byContactRows.length > 0) {
+                    msgClientId = byContactRows[0].id;
+                    msgTelefono = byContactRows[0].telefono;
                 }
             }
 
@@ -767,6 +1143,27 @@ Devuelve ÚNICAMENTE un JSON:
                 if (viaEntrada?.id_cliente) {
                     msgClientId = viaEntrada.id_cliente;
                     msgTelefono = (viaEntrada as any).clientes?.telefono || null;
+                }
+            }
+
+            if (!msgClientId && contactId) {
+                try {
+                    const resContact = await fetch(`${baseUrl}/contacts/${contactId}?with=custom_fields_values`, { headers: kommoHeaders });
+                    if (resContact.ok) {
+                        const contact = await resContact.json();
+                        const resolvedId = await processContact({
+                            id: contact.id,
+                            name: contact.name,
+                            custom_fields: normalizeApiCustomFields(contact.custom_fields_values),
+                        });
+                        if (resolvedId) {
+                            msgClientId = resolvedId;
+                            const { data: createdCli } = await supabaseClient.from('clientes').select('telefono').eq('id', resolvedId).maybeSingle();
+                            msgTelefono = createdCli?.telefono || null;
+                        }
+                    }
+                } catch (cErr) {
+                    console.warn('[kommo-webhook] No se pudo resolver contacto de Kommo bajo demanda:', cErr);
                 }
             }
 
@@ -811,16 +1208,54 @@ Devuelve ÚNICAMENTE un JSON:
             // así aparece en la pestaña "Documentos" del cliente en el panel.
             // Los audios (notas de voz) quedan afuera a propósito: solo deben
             // verse en la conversación, no como documento a revisar.
-            const isAudio = (mediaInfo.type || '').startsWith('audio/');
-            if (attachmentLink && mediaInfo.url && !isAudio) {
+            const mediaType = (mediaInfo.type || '').toLowerCase();
+            const isAudio = mediaType.startsWith('audio/');
+            const isVideo = mediaType.startsWith('video/');
+            if (attachmentLink && mediaInfo.url && !isAudio && !isVideo) {
+                // Guardar el archivo ANTES de la IA. Si la clasificación falla,
+                // el documento igual tiene que quedar en la ficha.
                 let targetClientId = principalClientId;
                 let finalDocName = mediaInfo.name || attachmentFileName || 'Documento de WhatsApp';
+                let pendingDocId: string | null = null;
 
-                // Si es una imagen y tenemos bytes y GROQ_API_KEY, clasificar y autocompletar con IA en la nube
+                try {
+                    const { data: existingPending } = await supabaseClient
+                        .from('documentos_pendientes')
+                        .select('id')
+                        .eq('url_archivo', mediaInfo.url)
+                        .limit(1);
+
+                    if (existingPending && existingPending.length > 0) {
+                        pendingDocId = existingPending[0].id;
+                    } else {
+                        const { data: insertedDoc, error: dpInsertErr } = await supabaseClient
+                            .from('documentos_pendientes')
+                            .insert({
+                                cliente_id: principalClientId,
+                                telefono: msgTelefono,
+                                url_archivo: mediaInfo.url,
+                                nombre_archivo: finalDocName,
+                                tipo_contenido: mediaInfo.type,
+                                origen: 'kommo',
+                                verificado: false,
+                            })
+                            .select('id')
+                            .single();
+                        if (dpInsertErr) {
+                            console.error('[kommo-webhook] Error insertando en documentos_pendientes:', dpInsertErr.message);
+                        } else {
+                            pendingDocId = insertedDoc?.id || null;
+                        }
+                    }
+                } catch (insertErr) {
+                    console.error('[kommo-webhook] No se pudo registrar el documento del chat:', insertErr);
+                }
+
+                let aiRes: { tipo: string; borroso: boolean; motivo: string | null; datos: Record<string, any> } | null = null;
                 const groqApiKey = Deno.env.get('GROQ_API_KEY');
-                if (groqApiKey && mediaInfo.bytes && (mediaInfo.type || '').startsWith('image/')) {
+                if (groqApiKey && mediaInfo.bytes && mediaType.startsWith('image/')) {
                     try {
-                        const aiRes = await classifyAndExtractCloud(mediaInfo.bytes, mediaInfo.type, groqApiKey);
+                        aiRes = await classifyAndExtractCloud(mediaInfo.bytes, mediaInfo.type || 'image/jpeg', groqApiKey);
                         if (aiRes) {
                             if (aiRes.borroso) {
                                 finalDocName = `⚠️ BORROSO - ${finalDocName}`;
@@ -829,10 +1264,13 @@ Devuelve ÚNICAMENTE un JSON:
                                     mensaje: `⚠️ Documento borroso recibido por WhatsApp para cliente #${principalClientId}: ${aiRes.motivo || 'Ilegible'}. Pide al cliente una nueva foto.`
                                 });
                             } else if (aiRes.tipo && aiRes.datos) {
-                                // Chequear si pertenece a un familiar
-                                const { data: currentClientRow } = await supabaseClient.from('clientes').select('id, nombre, cpf').eq('id', principalClientId).single();
+                                const { data: currentClientRow } = await supabaseClient
+                                    .from('clientes')
+                                    .select(CLIENT_IDENTITY_SELECT)
+                                    .eq('id', principalClientId)
+                                    .single();
                                 if (currentClientRow) {
-                                    const isMismatch = detectPersonMismatchCloud(currentClientRow.nombre, currentClientRow.cpf, aiRes.datos);
+                                    const isMismatch = detectPersonMismatchCloud(currentClientRow, aiRes.datos, aiRes.tipo);
                                     if (isMismatch) {
                                         const relatedClientId = await resolveOrCreateRelatedClientCloud(supabaseClient, principalClientId, aiRes.datos);
                                         if (relatedClientId) {
@@ -841,7 +1279,10 @@ Devuelve ÚNICAMENTE un JSON:
                                             await applyExtractedDataCloud(supabaseClient, relatedClientId, aiRes.datos);
                                         }
                                     } else {
-                                        finalDocName = `${aiRes.tipo} - ${(currentClientRow.nombre || aiRes.datos.nombre || '').toUpperCase()}`;
+                                        const resolvedName = !isPlaceholderNameCloud(currentClientRow.nombre)
+                                            ? currentClientRow.nombre
+                                            : (aiRes.datos.nombre || currentClientRow.nombre || '');
+                                        finalDocName = `${aiRes.tipo} - ${String(resolvedName).toUpperCase()}`;
                                         await applyExtractedDataCloud(supabaseClient, principalClientId, aiRes.datos);
                                     }
                                 }
@@ -854,18 +1295,22 @@ Devuelve ÚNICAMENTE un JSON:
 
                 const isSuccessfullyClassified = Boolean(
                     aiRes && !aiRes.borroso && aiRes.tipo &&
-                    !['DOCUMENTO', 'OTRO'].includes(aiRes.tipo.toUpperCase())
+                    !['DOCUMENTO', 'OTRO'].includes(String(aiRes.tipo).toUpperCase())
                 );
 
-                await supabaseClient.from('documentos_pendientes').insert({
-                    cliente_id: targetClientId,
-                    telefono: msgTelefono,
-                    url_archivo: mediaInfo.url,
-                    nombre_archivo: finalDocName,
-                    tipo_contenido: mediaInfo.type,
-                    origen: 'kommo',
-                    verificado: isSuccessfullyClassified
-                });
+                if (pendingDocId) {
+                    const { error: updateErr } = await supabaseClient
+                        .from('documentos_pendientes')
+                        .update({
+                            cliente_id: targetClientId,
+                            nombre_archivo: finalDocName,
+                            verificado: isSuccessfullyClassified,
+                        })
+                        .eq('id', pendingDocId);
+                    if (updateErr) {
+                        console.error('[kommo-webhook] Error actualizando documento pendiente:', updateErr.message);
+                    }
+                }
             }
         }
     };

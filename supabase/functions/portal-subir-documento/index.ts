@@ -1,5 +1,11 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
+import {
+  buildCpfOrFilter,
+  CLIENT_IDENTITY_SELECT,
+  identityDocOrFilter,
+  readIdentityDoc,
+} from '../_shared/postgrestFilters.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -135,7 +141,7 @@ Devuelve ÚNICAMENTE un objeto JSON puro, sin markdown, con esta forma exacta:
 
     return { tipo, datos }
   } catch (err) {
-    console.warn('[portal-subir-documento] Clasificación/extracción IA falló, usando tipo genérico:', err.message)
+    console.warn('[portal-subir-documento] Clasificación/extracción IA falló, usando tipo genérico:', (err as Error).message)
     return { tipo: null, datos: {} }
   }
 }
@@ -145,7 +151,7 @@ Devuelve ÚNICAMENTE un objeto JSON puro, sin markdown, con esta forma exacta:
 // para que un documento borroso o mal leído jamás corrija silenciosamente un
 // dato que el staff ya revisó. Si no hay nada nuevo que llenar, no hace UPDATE.
 async function rellenarDatosFaltantesCliente(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: any,
   clienteId: number,
   datosExtraidos: Record<string, string>
 ): Promise<void> {
@@ -184,60 +190,235 @@ async function rellenarDatosFaltantesCliente(
   }
 }
 
-const normalizeName = (name: string) => name
-  .toLowerCase()
+const NAME_CONNECTORS = new Set(['de', 'del', 'la', 'las', 'los', 'da', 'das', 'do', 'dos', 'e', 'y'])
+const PLACEHOLDER_EXACT = new Set([
+  'sin nombre', 'cliente', 'nuevo cliente', 'nuevo familiar', 'desconocido',
+  'desconocida', 'usuario', 'whatsapp', 'kommo', 'contacto', 'lead',
+  'no name', 'unknown', 's/n', 'na', 'n/a', 'none', 'null', 'test',
+])
+const NON_IDENTITY_DOC_TYPES = ['RESIDENCIA', 'DOMICILIO', 'PIX', 'PAGO', 'FATURA', 'FACTURA', 'COMPROBANTE', 'COMPROVANTE', 'RECIBO', 'FORMULARIO', 'OTRO']
+
+const normalizeName = (name: string) => String(name || '')
   .normalize('NFD')
-  .replace(/[̀-ͯ]/g, '')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  .replace(/[.,;:/\\\-_()[\]{}"'`]+/g, ' ')
+  .replace(/\s+/g, ' ')
   .trim()
 
-// Heurística de "documento extraviado": ¿el nombre/CPF que la IA leyó
-// pertenece claramente a otra persona, distinta del dueño de la cuenta del
-// Portal? Misma lógica que detectPersonMismatch en
-// src/services/clientExtractionService.js (dashboard) -- no se puede
-// importar ese archivo acá porque usa el DOM del navegador en otras partes.
-function detectPersonMismatch(currentNombre: string | null, currentCpf: string | null, datos: Record<string, string>): boolean {
-  if (!datos.nombre) return false
-
-  const cpfIsDifferent = !!(datos.cpf && currentCpf && datos.cpf !== currentCpf)
-
-  const currentName = normalizeName(currentNombre || '')
-  const extractedName = normalizeName(datos.nombre)
-  if (!currentName || !extractedName) return cpfIsDifferent
-
-  const w1 = currentName.split(/\s+/).filter((w) => w.length > 2)
-  const w2 = extractedName.split(/\s+/).filter((w) => w.length > 2)
-  if (w1.length === 0 || w2.length === 0) return cpfIsDifferent
-
-  const firstNamesMatch = w1[0] === w2[0]
-  const sharedWords = w1.filter((w) => w2.includes(w)).length
-  const nameIsDifferent = sharedWords === 0 || (sharedWords === 1 && !firstNamesMatch)
-
-  return nameIsDifferent || cpfIsDifferent
+const isPlaceholderName = (name: string | null | undefined): boolean => {
+  const norm = normalizeName(name || '')
+  if (!norm || norm.length < 2) return true
+  if (PLACEHOLDER_EXACT.has(norm)) return true
+  const letters = norm.replace(/[^a-z]/g, '')
+  const digits = norm.replace(/\D/g, '')
+  if (letters.length < 2) return true
+  if (digits.length >= 6 && letters.length <= 4) return true
+  return /^(cliente|contacto|whatsapp|usuario|lead)\s*\d*$/.test(norm)
 }
 
-// Cuando detectPersonMismatch da true: busca si esta persona ya es cliente
-// (por CPF exacto, si no por nombre) y si no existe la crea -- siempre
-// vinculada al cliente dueño de la cuenta del Portal vía relaciones_clientes
-// (tipo 'Familiar', misma convención que el flujo manual del dashboard). No
-// mueve el documento acá, eso lo hace el caller.
+const tokenizeName = (name: string, keepSingle = false): string[] => {
+  const filtered = normalizeName(name).split(' ').filter((t) => t && !NAME_CONNECTORS.has(t))
+  return keepSingle ? filtered : filtered.filter((t) => t.length >= 2)
+}
+
+const cleanCpfDigits = (val: unknown): string => {
+  const d = String(val || '').replace(/\D/g, '')
+  return d.length === 11 ? d : ''
+}
+
+const normalizeDocCode = (val: unknown): string =>
+  val ? String(val).trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : ''
+
+const levenshtein = (a: string, b: string): number => {
+  if (a === b) return 0
+  const m = a.length, n = b.length
+  const prev = Array.from({ length: n + 1 }, (_, j) => j)
+  const curr = new Array(n + 1)
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i
+    for (let j = 1; j <= n; j++) {
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    for (let j = 0; j <= n; j++) prev[j] = curr[j]
+  }
+  return prev[n]
+}
+
+const isGenderPair = (a: string, b: string): boolean => {
+  if (a.length === b.length && a.length >= 4 && a.slice(0, -1) === b.slice(0, -1)) {
+    const ends = new Set([a.slice(-1), b.slice(-1)])
+    if (ends.has('a') && ends.has('o')) return true
+  }
+  const s = a.length < b.length ? a : b
+  const l = a.length < b.length ? b : a
+  return l.length === s.length + 1 && l === `${s}a` && s.length >= 4
+}
+
+const phoneticKey = (t: string): string =>
+  t.replace(/ph/g, 'f').replace(/qu/g, 'k').replace(/z/g, 's').replace(/y/g, 'i').replace(/v/g, 'b').replace(/(.)\1+/g, '$1')
+
+const areTokensEqual = (a: string, b: string, allowInitial = false): boolean => {
+  if (!a || !b) return false
+  if (a === b) return true
+  if ((a === 'miguel' && b === 'miquel') || (a === 'miquel' && b === 'miguel')) return true
+  if (allowInitial) {
+    if (a.length === 1 && b.length >= 3 && b.startsWith(a)) return true
+    if (b.length === 1 && a.length >= 3 && a.startsWith(b)) return true
+  }
+  if (a.length < 2 || b.length < 2 || isGenderPair(a, b)) return false
+  if (phoneticKey(a) === phoneticKey(b) && Math.min(a.length, b.length) >= 3) return true
+  const minLen = Math.min(a.length, b.length)
+  const maxDist = minLen >= 8 ? 2 : minLen >= 4 ? 1 : 0
+  return maxDist > 0 && levenshtein(a, b) <= maxDist
+}
+
+const compareNames = (nameA: string, nameB: string, allowSinglePartial = false): { same: boolean; score: number } => {
+  const nA = normalizeName(nameA), nB = normalizeName(nameB)
+  if (!nA || !nB) return { same: false, score: 0 }
+  if (nA === nB) return { same: true, score: 1 }
+
+  const tA = tokenizeName(nameA, true), tB = tokenizeName(nameB, true)
+  const mA = tA.filter((t) => t.length >= 2), mB = tB.filter((t) => t.length >= 2)
+  if (mA.length === 0 || mB.length === 0) return { same: false, score: 0 }
+
+  const shorter = tA.length <= tB.length ? tA : tB
+  const longer = tA.length <= tB.length ? tB : tA
+  const used = new Set<number>()
+  let matched = 0
+  for (const sTok of shorter) {
+    const idx = longer.findIndex((lTok, j) => !used.has(j) && areTokensEqual(sTok, lTok, true))
+    if (idx !== -1) { used.add(idx); matched++ }
+  }
+
+  if (tA.length === 1 || tB.length === 1) {
+    if (!allowSinglePartial) return { same: false, score: 0 }
+    const s = tA.length === 1 ? tA[0] : tB[0]
+    const multi = tA.length === 1 ? tB : tA
+    const ok = multi.some((t) => areTokensEqual(s, t) || (s.length >= 4 && t.startsWith(s)))
+    return { same: ok, score: ok ? 0.75 : 0 }
+  }
+
+  const covS = matched / shorter.length
+  const covL = matched / longer.length
+  const firstMatch = areTokensEqual(tA[0], tB[0], true)
+  if (matched === shorter.length && matched >= 2) return { same: true, score: 0.85 + 0.15 * covL }
+  if (shorter.length >= 3 && matched >= 2 && (firstMatch || covS >= 0.75)) return { same: true, score: 0.75 + 0.2 * covS }
+  return { same: false, score: covS * 0.5 }
+}
+
+function detectPersonMismatch(
+  currentCliente: { nombre?: string | null; cpf?: string | null; numero_pasaporte?: string | null; carnet_identidad?: string | null; rnm?: string | null; campos_personalizados?: Record<string, unknown> | null } | null,
+  datos: Record<string, string>,
+  tipoDoc: string | null
+): boolean {
+  if (!currentCliente) return false
+  const upperType = String(tipoDoc || '').toUpperCase()
+  if (!upperType.includes('SISCONARE') && !upperType.includes('REFUGIO') && NON_IDENTITY_DOC_TYPES.some((t) => upperType.includes(t))) {
+    return false
+  }
+
+  const extCpf = cleanCpfDigits(datos.cpf)
+  const curCpf = cleanCpfDigits(currentCliente.cpf)
+  if (extCpf && curCpf) return extCpf !== curCpf
+
+  const extPas = normalizeDocCode(datos.numero_pasaporte)
+  if (extPas && extPas === normalizeDocCode(readIdentityDoc(currentCliente, 'numero_pasaporte'))) return false
+  const extCi = normalizeDocCode(datos.carnet_identidad)
+  if (extCi && extCi === normalizeDocCode(readIdentityDoc(currentCliente, 'carnet_identidad'))) return false
+  const extRnm = normalizeDocCode(datos.rnm)
+  if (extRnm && extRnm === normalizeDocCode(readIdentityDoc(currentCliente, 'rnm'))) return false
+
+  if (isPlaceholderName(currentCliente.nombre) || !datos.nombre || isPlaceholderName(datos.nombre)) {
+    return false
+  }
+
+  return !compareNames(currentCliente.nombre || '', datos.nombre, true).same
+}
+
 async function resolveOrCreateRelatedClient(
-  supabaseAdmin: ReturnType<typeof createClient>,
+  supabaseAdmin: any,
   currentClienteId: number,
   datosExtraidos: Record<string, string>
 ): Promise<number> {
-  let query = supabaseAdmin.from('clientes').select('id').neq('id', currentClienteId)
-  query = datosExtraidos.cpf
-    ? query.eq('cpf', datosExtraidos.cpf)
-    : query.ilike('nombre', `%${datosExtraidos.nombre}%`)
-  const { data: matches } = await query.limit(1)
+  const cleanCpf = cleanCpfDigits(datosExtraidos.cpf)
+  const formattedCpf = cleanCpf ? `${cleanCpf.slice(0, 3)}.${cleanCpf.slice(3, 6)}.${cleanCpf.slice(6, 9)}-${cleanCpf.slice(9, 11)}` : ''
+  const cleanPas = normalizeDocCode(datosExtraidos.numero_pasaporte)
+  const cleanCi = normalizeDocCode(datosExtraidos.carnet_identidad)
+  const cleanRnm = normalizeDocCode(datosExtraidos.rnm)
 
-  let targetClienteId: number
-  if (matches && matches.length > 0) {
-    targetClienteId = matches[0].id
-  } else {
+  const candidates: Array<{ id: number; nombre?: string; cpf?: string; numero_pasaporte?: string | null; carnet_identidad?: string | null; rnm?: string | null; campos_personalizados?: Record<string, unknown> }> = []
+  const seen = new Set<number>()
+  const addCands = (rows: typeof candidates | null) => {
+    for (const r of rows || []) {
+      if (r && r.id !== currentClienteId && !seen.has(r.id)) {
+        seen.add(r.id)
+        candidates.push(r)
+      }
+    }
+  }
+
+  if (cleanCpf) {
+    const cpfFilter = buildCpfOrFilter(cleanCpf)
+    if (cpfFilter) {
+      const { data } = await supabaseAdmin.from('clientes').select(CLIENT_IDENTITY_SELECT).neq('id', currentClienteId).or(cpfFilter).limit(10)
+      addCands(data as typeof candidates | null)
+    }
+  }
+
+  const docFilter = identityDocOrFilter({ numero_pasaporte: cleanPas, carnet_identidad: cleanCi, rnm: cleanRnm })
+  if (docFilter) {
+    const { data } = await supabaseAdmin.from('clientes').select(CLIENT_IDENTITY_SELECT).neq('id', currentClienteId).or(docFilter).limit(10)
+    addCands(data as typeof candidates | null)
+  }
+
+  if (datosExtraidos.nombre && !isPlaceholderName(datosExtraidos.nombre)) {
+    const stems = [...new Set(
+      tokenizeName(datosExtraidos.nombre)
+        .flatMap((tok) => tok.match(/[a-z]{3,}/g) || [])
+        .map((r) => r.slice(0, Math.min(r.length, 5)))
+    )].slice(0, 4)
+    if (stems.length > 0) {
+      const { data } = await supabaseAdmin.from('clientes').select(CLIENT_IDENTITY_SELECT).neq('id', currentClienteId).or(stems.map((s) => `nombre.ilike.%${s}%`).join(',')).limit(100)
+      addCands(data as typeof candidates | null)
+    }
+  }
+
+  let targetClienteId: number | null = null
+  if (cleanCpf) {
+    const hit = candidates.find((c) => cleanCpfDigits(c.cpf) === cleanCpf)
+    if (hit) targetClienteId = hit.id
+  }
+  if (!targetClienteId) {
+    for (const c of candidates) {
+      if (cleanPas && normalizeDocCode(readIdentityDoc(c, 'numero_pasaporte')) === cleanPas) { targetClienteId = c.id; break }
+      if (cleanCi && normalizeDocCode(readIdentityDoc(c, 'carnet_identidad')) === cleanCi) { targetClienteId = c.id; break }
+      if (cleanRnm && normalizeDocCode(readIdentityDoc(c, 'rnm')) === cleanRnm) { targetClienteId = c.id; break }
+    }
+  }
+  if (!targetClienteId && datosExtraidos.nombre && !isPlaceholderName(datosExtraidos.nombre)) {
+    let bestScore = 0
+    for (const c of candidates) {
+      if (isPlaceholderName(c.nombre)) continue
+      const candCpf = cleanCpfDigits(c.cpf)
+      if (cleanCpf && candCpf && candCpf !== cleanCpf) continue
+      const cmp = compareNames(c.nombre || '', datosExtraidos.nombre, false)
+      if (cmp.same && cmp.score > bestScore) {
+        bestScore = cmp.score
+        targetClienteId = c.id
+      }
+    }
+  }
+
+  if (!targetClienteId) {
+    const insertPayload: Record<string, unknown> = { ...datosExtraidos }
+    if (formattedCpf) insertPayload.cpf = formattedCpf
+    if (datosExtraidos.nombre) insertPayload.nombre = datosExtraidos.nombre.trim().toUpperCase()
+    insertPayload.estado_cliente = 'nuevo'
+    insertPayload.canal_adquisicion = 'Familiar Vinculado'
     const { data: nuevoCliente, error: createError } = await supabaseAdmin
       .from('clientes')
-      .insert(datosExtraidos)
+      .insert(insertPayload)
       .select('id')
       .single()
     if (createError || !nuevoCliente) throw createError || new Error('No se pudo crear el cliente relacionado.')
@@ -259,6 +440,10 @@ async function resolveOrCreateRelatedClient(
     if (relError && relError.code !== '23505') {
       console.warn('[portal-subir-documento] Error creando relación automática:', relError.message)
     }
+  }
+
+  if (!targetClienteId) {
+    throw new Error('No se pudo resolver ni crear el cliente relacionado.')
   }
 
   return targetClienteId
@@ -358,11 +543,11 @@ serve(async (req) => {
       try {
         const { data: clienteActual } = await supabaseAdmin
           .from('clientes')
-          .select('nombre, cpf')
+          .select('nombre, cpf, campos_personalizados')
           .eq('id', clienteId)
           .single()
 
-        if (detectPersonMismatch(clienteActual?.nombre ?? null, clienteActual?.cpf ?? null, datosExtraidos)) {
+        if (detectPersonMismatch(clienteActual, datosExtraidos, tipoClasificado)) {
           const targetClienteId = await resolveOrCreateRelatedClient(supabaseAdmin, clienteId, datosExtraidos)
 
           await supabaseAdmin
@@ -374,7 +559,7 @@ serve(async (req) => {
           clienteParaDatos = targetClienteId
         }
       } catch (mismatchErr) {
-        console.warn('[portal-subir-documento] Chequeo de persona distinta falló:', mismatchErr.message)
+        console.warn('[portal-subir-documento] Chequeo de persona distinta falló:', (mismatchErr as Error).message)
       }
     }
 
@@ -392,7 +577,7 @@ serve(async (req) => {
 
   } catch (error) {
     console.error('Error subiendo documento del portal:', error)
-    return new Response(JSON.stringify({ error: error.message }), {
+    return new Response(JSON.stringify({ error: (error as Error).message }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 500,
     })

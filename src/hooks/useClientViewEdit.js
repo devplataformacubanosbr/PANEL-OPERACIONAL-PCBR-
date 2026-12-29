@@ -11,6 +11,7 @@ import { supabase } from '../supabaseClient';
 import toast from 'react-hot-toast';
 import { handleError } from '../utils/errorHandler';
 import { FIXED_FIELDS_CATALOG, DEFAULT_CLIENT_CATEGORIES, SYSTEM_LINKED_FIELD_IDS } from '../components/clientView.constants';
+import { isOcrDumpField } from '../utils/documentExtractionPolicy';
 
 export default function useClientViewEdit({ clientId, client, customFieldsConfig = [], fetchClientData }) {
   // FIXED_FIELDS_CATALOG solo trae los campos que SÍ son columnas reales de
@@ -21,7 +22,7 @@ export default function useClientViewEdit({ clientId, client, customFieldsConfig
   // (JSONB) usando cf.identificador como clave — ver clientView.constants.js.
   const mergedFields = [
     ...FIXED_FIELDS_CATALOG,
-    ...customFieldsConfig.map(cf => ({
+    ...customFieldsConfig.filter(cf => !isOcrDumpField(cf)).map(cf => ({
       id: cf.identificador,
       nombre_campo: cf.nombre_campo,
       requerido: cf.requerido,
@@ -89,7 +90,7 @@ export default function useClientViewEdit({ clientId, client, customFieldsConfig
       // Además de las 3 por defecto, incluir cualquier categoría dinámica que
       // ya tenga campos (ej. una creada con "+" desde la ficha del cliente) —
       // si no, esos campos quedaban invisibles en este modal.
-      const extraCategorias = [...new Set(customFieldsConfig.map(cf => cf.categoria))]
+      const extraCategorias = [...new Set(customFieldsConfig.filter(cf => !isOcrDumpField(cf)).map(cf => cf.categoria))]
         .filter(c => c && !DEFAULT_CLIENT_CATEGORIES.includes(c));
       activeCategoriasNombres = [...DEFAULT_CLIENT_CATEGORIES, ...extraCategorias];
     } else {
@@ -208,7 +209,8 @@ export default function useClientViewEdit({ clientId, client, customFieldsConfig
   // ── Save a single field's value (autoguardado inline desde la pestaña) ──────
   const handleSaveFieldValue = async (fieldId, rawValue) => {
     try {
-      const value = (rawValue ?? '').toString().trim().toUpperCase() || null;
+      const trimmed = (rawValue ?? '').toString().trim();
+      const value = !trimmed ? null : (fieldId === 'email' ? trimmed.toLowerCase() : trimmed.toUpperCase());
       const isCustomJson = fixedFields.find(f => f.id === fieldId)?.is_custom_json;
       if (isCustomJson) {
         const customJsonUpdates = { ...(client.campos_personalizados || {}) };
@@ -403,7 +405,9 @@ export default function useClientViewEdit({ clientId, client, customFieldsConfig
 
       for (const field of editFormData) {
         if (field.es_fijo) {
-          let upperValue = field.valor?.toUpperCase() || null;
+          let upperValue = field.id === 'email'
+            ? (field.valor?.trim().toLowerCase() || null)
+            : (field.valor?.toUpperCase() || null);
           if (field.id === 'nombre') {
             upperValue = `${(field._nombres || '').trim()} ${(field._apellidos || '').trim()}`.trim().toUpperCase();
             upperValue = upperValue || null;
@@ -439,7 +443,9 @@ export default function useClientViewEdit({ clientId, client, customFieldsConfig
       // Process newFields (Custom EAV fields added via dropdown)
       for (const nf of newFields) {
         if (!nf.campo_id || !nf.valor) continue;
-        const upperVal = nf.valor.toUpperCase();
+        const upperVal = nf.campo_id === 'email'
+          ? nf.valor.trim().toLowerCase()
+          : nf.valor.toUpperCase();
 
         const isFixed = fixedFields.find(f => f.id === nf.campo_id);
         if (isFixed) {

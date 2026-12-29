@@ -6,6 +6,8 @@
  */
 import { supabase } from '../supabaseClient';
 import { registrarAccionHistorial } from './equipoService';
+import { buildCpfOrFilter, buildPhoneIlikeFilter, quotePostgrestValue } from '../utils/postgrestFilters';
+import { arePhonesEquivalent, cleanCpfDigits, comparePersonNames, isPlaceholderName } from '../utils/personMatcher';
 // ── Clientes ──────────────────────────────────────────────────────────────────
 export const getCliente = async (id) => {
   const { data, error } = await supabase.from('clientes').select('*').eq('id', id).single();
@@ -37,7 +39,66 @@ export const getConfigCamposClientes = async () => {
   return data || [];
 };
 
-export const createCliente = async (clienteData) => {
+export async function findBlockingDuplicate(clienteData, { allowSharedPhone = false } = {}) {
+  const cleanCpf = cleanCpfDigits(clienteData?.cpf);
+  const email = String(clienteData?.email || '').trim().toLowerCase();
+  const telefono = clienteData?.telefono || '';
+  const identitySelect = 'id, nombre, cpf, telefono, email, campos_personalizados';
+
+  const cpfFilter = buildCpfOrFilter(cleanCpf);
+  if (cpfFilter && cleanCpf) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .or(cpfFilter)
+      .order('id', { ascending: true })
+      .limit(10);
+    if (error) throw error;
+    const cpfHit = (data || []).find(row => cleanCpfDigits(row.cpf) === cleanCpf);
+    if (cpfHit) return cpfHit;
+  }
+
+  if (email) {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select(identitySelect)
+      .ilike('email', email)
+      .limit(5);
+    if (error) throw error;
+    const emailHit = (data || []).find(row => String(row.email || '').trim().toLowerCase() === email);
+    if (emailHit) return emailHit;
+  }
+
+  if (!allowSharedPhone && telefono) {
+    const phoneFilter = buildPhoneIlikeFilter(telefono);
+    if (phoneFilter) {
+      const { data, error } = await supabase
+        .from('clientes')
+        .select(identitySelect)
+        .or(phoneFilter)
+        .order('id', { ascending: true })
+        .limit(20);
+      if (error) throw error;
+      const phoneHit = (data || []).find(row => {
+        if (!arePhonesEquivalent(row.telefono, telefono)) return false;
+        if (isPlaceholderName(row.nombre) || isPlaceholderName(clienteData?.nombre)) return true;
+        return comparePersonNames(row.nombre, clienteData?.nombre, { allowSingleTokenPartial: true }).same;
+      });
+      if (phoneHit) return phoneHit;
+    }
+  }
+
+  return null;
+}
+
+export const createCliente = async (clienteData, options = {}) => {
+  const existing = await findBlockingDuplicate(clienteData, options);
+  if (existing) {
+    const err = new Error('Ese cliente ya existe. No se creó una ficha duplicada.');
+    err.code = 'DUPLICATE_CLIENT';
+    err.existingClient = existing;
+    throw err;
+  }
   const { data, error } = await supabase.from('clientes').insert([clienteData]).select().single();
   if (error) throw error;
   return data;
@@ -112,10 +173,24 @@ export const getCredencialesPortal = async (id) => {
 // ── Búsqueda ──────────────────────────────────────────────────────────────────
 export const searchClientes = async (query) => {
   const sanitized = query.trim().replace(/[%_]/g, '\\$&'); // Escapar caracteres especiales de LIKE
+  if (!sanitized) return [];
+  const digits = sanitized.replace(/\D/g, '');
+  const like = quotePostgrestValue(`%${sanitized}%`);
+  const orParts = [
+    `nombre.ilike.${like}`,
+    `email.ilike.${like}`,
+    `cpf.ilike.${like}`,
+    `telefono.ilike.${like}`,
+  ];
+  if (digits.length >= 3 && digits !== sanitized) {
+    const digitLike = quotePostgrestValue(`%${digits}%`);
+    orParts.push(`cpf.ilike.${digitLike}`);
+    orParts.push(`telefono.ilike.${digitLike}`);
+  }
   const { data, error } = await supabase
     .from('clientes')
-    .select('id, nombre, cpf')
-    .ilike('nombre', `%${sanitized}%`)
+    .select('id, nombre, cpf, telefono, email')
+    .or(orParts.join(','))
     .limit(50);
   if (error) throw error;
   return data || [];
@@ -131,9 +206,25 @@ export const getRelaciones = async (clientId) => {
   return data || [];
 };
 
-export const insertRelacion = async ({ cliente_id, cliente_relacionado_id, tipo_relacion }) => {
+export const insertRelacion = async ({ cliente_id, cliente_relacionado_id, tipo_relacion, descripcion = null }) => {
+  const { data: existing } = await supabase
+    .from('relaciones_clientes')
+    .select('id')
+    .or(`and(cliente_id.eq.${cliente_id},cliente_relacionado_id.eq.${cliente_relacionado_id}),and(cliente_id.eq.${cliente_relacionado_id},cliente_relacionado_id.eq.${cliente_id})`)
+    .limit(1);
+  if (existing && existing.length > 0) {
+    const err = new Error('Estos clientes ya están vinculados');
+    err.code = '23505';
+    throw err;
+  }
+
   // 1. Insertar relación original
-  const { error } = await supabase.from('relaciones_clientes').insert({ cliente_id, cliente_relacionado_id, tipo_relacion });
+  const { error } = await supabase.from('relaciones_clientes').insert({
+    cliente_id,
+    cliente_relacionado_id,
+    tipo_relacion,
+    ...(descripcion ? { descripcion } : {}),
+  });
   if (error) throw error;
   registrarAccionHistorial(cliente_id, 'NUEVA_RELACION', `Vinculó a otro cliente como ${tipo_relacion}`);
 
@@ -182,7 +273,7 @@ export const insertRelacion = async ({ cliente_id, cliente_relacionado_id, tipo_
           newRels.push({
             cliente_id: min,
             cliente_relacionado_id: max,
-            tipo_relacion: tipo_relacion
+            tipo_relacion: 'Familiar'
           });
           existingPairs.add(`${min}-${max}`);
         }

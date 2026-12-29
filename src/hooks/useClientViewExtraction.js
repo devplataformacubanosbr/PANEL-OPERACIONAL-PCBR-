@@ -9,9 +9,12 @@
 import { useState, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
 import toast from 'react-hot-toast';
-import { analyzeDocumentImage } from '../services/aiService';
+import { analyzeIncomingDocument } from '../services/aiService';
 import { applyExtractedDataToClient, AI_FIELD_MAP } from '../services/clientExtractionService';
+import { downloadDocumentBlob, reassignDocument, saveDocumentClassification } from '../services/storageService';
+import { buildClassifiedDocumentName } from '../utils/documentExtractionPolicy';
 import { FIXED_FIELDS_CATALOG } from '../components/clientView.constants';
+import { isOcrDumpField } from '../utils/documentExtractionPolicy';
 
 /**
  * Columnas reales de `clientes`. Los 13 campos migratorios (rnm, numero_pasaporte,
@@ -29,7 +32,7 @@ const FIXED_COLUMN_IDS = new Set(FIXED_FIELDS_CATALOG.map(f => f.id));
 export function getExtraCustomFieldsForAiPrompt(customFieldsConfig) {
   const known = new Set([...FIXED_COLUMN_IDS, ...Object.values(AI_FIELD_MAP)]);
   return (customFieldsConfig || [])
-    .filter(cf => !known.has(cf.identificador))
+    .filter(cf => !known.has(cf.identificador) && !isOcrDumpField(cf))
     .map(cf => ({ identificador: cf.identificador, nombre_campo: cf.nombre_campo }));
 }
 
@@ -85,9 +88,11 @@ export default function useClientViewExtraction({ clientId, fetchClientData, cli
     if (!doc || !targetClientId || targetClientId === clientId) return;
 
     try {
-      // Fetch the source document to get its URL
+      const isPendiente = typeof doc.id === 'string' && doc.id.includes('-');
+      const table = isPendiente ? 'documentos_pendientes' : 'documentos_operacionales';
+
       const { data: sourceDoc } = await supabase
-        .from('documentos_operacionales')
+        .from(table)
         .select('*')
         .eq('id', doc.id)
         .single();
@@ -97,76 +102,39 @@ export default function useClientViewExtraction({ clientId, fetchClientData, cli
         return;
       }
 
-      // Update the document record to move it to the target client
-      const { data: newDoc, error } = await supabase
-        .from('documentos_operacionales')
-        .update({
-          id_cliente: targetClientId,
-          estado: 'pendiente'
-        })
-        .eq('id', doc.id)
-        .select()
-        .single();
-
-      if (error) {
-        alert(`Error al mover el documento: ${error.message}`);
+      const { success, error } = await reassignDocument(doc.id, targetClientId, null, { markVerified: false });
+      if (!success) {
+        alert(`Error al mover el documento: ${error}`);
         return;
       }
+      const newDoc = { ...sourceDoc, [isPendiente ? 'cliente_id' : 'id_cliente']: targetClientId };
 
       alert('Documento movido al cliente relacionado exitosamente.');
       if (setDraggedDocument) setDraggedDocument(null);
 
-      // If the document is an image or PDF, run AI analysis targeting the related client
-      if (sourceDoc.tipo_contenido.startsWith('image/') || sourceDoc.tipo_contenido === 'application/pdf') {
+      const mimeType = sourceDoc.tipo_contenido || '';
+      const isImgOrPdf = mimeType.startsWith('image/') || mimeType === 'application/pdf' || /\.(pdf|jpe?g|png|webp)$/i.test(sourceDoc.nombre_archivo || '');
+      if (isImgOrPdf) {
         const toastId = toast.loading('Analizando documento para el cliente relacionado...');
         try {
           const { data: targetClient } = await supabase.from('clientes').select('*').eq('id', targetClientId).single();
+          const blob = await downloadDocumentBlob(sourceDoc);
+          const isPdf = mimeType === 'application/pdf' || (sourceDoc.nombre_archivo || '').toLowerCase().endsWith('.pdf');
+          const file = new File([blob], sourceDoc.nombre_archivo || (isPdf ? 'documento.pdf' : 'imagen.jpg'), { type: mimeType || (isPdf ? 'application/pdf' : 'image/jpeg') });
 
-          let downloadUrl = sourceDoc.url_archivo;
-          if (!downloadUrl.startsWith('http')) {
-            const { getSignedUrl } = await import('../services/storageService');
-            downloadUrl = await getSignedUrl(sourceDoc.url_archivo);
-          }
-
-          const response = await fetch(downloadUrl);
-          if (!response.ok) {
-            throw new Error(`Error al descargar archivo: HTTP ${response.status}`);
-          }
-          
-          const blob = await response.blob();
-          
-          // Verificar si realmente es un HTML mirando su contenido real
-          const textPreview = await blob.slice(0, 15).text();
-          if (textPreview.toLowerCase().includes('<!doctype') || textPreview.toLowerCase().includes('<html')) {
-            throw new Error(`¡El archivo descargado es una página web (HTML) en lugar de un PDF! Esto significa que la URL está redirigiendo a la aplicación en lugar del archivo real. URL intentada: ${downloadUrl}`);
-          }
-
-          const isPdf = sourceDoc.tipo_contenido === 'application/pdf';
-          const file = new File([blob], isPdf ? 'documento.pdf' : 'imagen.jpg', { type: sourceDoc.tipo_contenido });
-
-          let fileOrBase64 = file;
-          if (isPdf) {
-            const { convertPdfPageToImageBase64 } = await import('../services/pdfToImage');
-            ({ base64: fileOrBase64 } = await convertPdfPageToImageBase64(file));
-          }
-
-          const aiData = await analyzeDocumentImage(fileOrBase64, getExtraCustomFieldsForAiPrompt(customFieldsConfig));
+          const aiData = await analyzeIncomingDocument(file, getExtraCustomFieldsForAiPrompt(customFieldsConfig));
           if (aiData && Object.keys(aiData).filter(k => aiData[k]).length > 0) {
             toast.dismiss(toastId);
 
             // Auto-renombrar inmediatamente y añadir al estado
-            const tipo = aiData.TIPO_DOCUMENTO || 'DOCUMENTO';
-            const nombre = aiData.NOMBRE_COMPLETO || 'DESCONOCIDO';
-            const newFileName = `${tipo} - ${nombre}`.toUpperCase();
+            const newFileName = buildClassifiedDocumentName(aiData, sourceDoc.nombre_archivo);
             
             aiData.NOMBRE_ARCHIVO = newFileName;
 
             if (newDoc) {
-              const isUuid = typeof newDoc.id === 'string' && newDoc.id.includes('-');
-              const table = isUuid ? 'documentos_pendientes' : 'documentos_operacionales';
-              supabase.from(table).update({ nombre_archivo: newFileName }).eq('id', newDoc.id).then(() => {
+              saveDocumentClassification(newDoc, aiData).then(() => {
                 if (typeof fetchClientData === 'function') fetchClientData(true);
-              });
+              }).catch(() => {});
             }
 
             setExtractedData(aiData);

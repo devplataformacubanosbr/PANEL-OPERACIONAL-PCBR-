@@ -34,7 +34,7 @@ const fieldValue = (contact, fieldId) => {
     return field?.dynamic ? contact?.campos_personalizados?.[fieldId] : contact?.[fieldId];
 };
 
-const MergeContactsModal = ({ isOpen, onClose, contact1, contact2, onMergeComplete }) => {
+const MergeContactsModal = ({ isOpen, onClose, contact1, contact2, onMergeComplete, defaultKeepId = null }) => {
     const [copiedId, setCopiedId] = useState(null);
     const [selectedContact, setSelectedContact] = useState('contact1');
     const [mergeData, setMergeData] = useState({});
@@ -61,8 +61,11 @@ const MergeContactsModal = ({ isOpen, onClose, contact1, contact2, onMergeComple
             
             setSelectedSources(initialSources);
             setMergeData(initialMergeData);
+            if (defaultKeepId != null) {
+                setSelectedContact(String(contact1.id) === String(defaultKeepId) ? 'contact1' : 'contact2');
+            }
         }
-    }, [contact1, contact2]);
+    }, [contact1, contact2, defaultKeepId]);
 
     const handleCopy = (text, id) => {
         navigator.clipboard.writeText(text);

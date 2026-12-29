@@ -66,7 +66,7 @@ export default function useClientViewRelations({ clientId, queryClient }) {
       toast.success('Cliente vinculado correctamente', { id: toastId });
     } catch (err) {
       console.error('[useClientViewRelations] handleRelateClient:', err);
-      toast.error('Error al vincular cliente', { id: toastId });
+      toast.error(err?.code === '23505' || /ya están vinculados/i.test(err?.message || '') ? 'Estos clientes ya están vinculados' : 'Error al vincular cliente', { id: toastId });
     }
   }, [clientId, selectedRelateId, selectedRelateType, queryClient]);
 

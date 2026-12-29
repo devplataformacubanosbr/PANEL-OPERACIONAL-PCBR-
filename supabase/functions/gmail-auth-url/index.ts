@@ -19,7 +19,7 @@ serve(async (req) => {
       throw new Error("Gmail credentials (GMAIL_CLIENT_ID, GMAIL_REDIRECT_URI) not configured in edge function environment.");
     }
 
-    const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.send');
+    const scope = encodeURIComponent('https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file');
     const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(returnUrl)}`;
 
     return new Response(JSON.stringify({ url: authUrl }), {

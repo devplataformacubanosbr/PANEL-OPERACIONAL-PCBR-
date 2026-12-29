@@ -27,7 +27,7 @@ export const GlobalAgendamientoListener = () => {
             .eq('requerimento', agendamento.requerimento)
             .order('creado_em', { ascending: false })
             .limit(1)
-            .single();
+            .maybeSingle();
 
           if (!pendiente || !pendiente.entrada_id) {
             console.warn('[GlobalAgendamientoListener] No se encontró entrada_id para el requerimiento', agendamento.requerimento);

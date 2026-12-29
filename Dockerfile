@@ -35,21 +35,34 @@ ENV VITE_CHATWOOT_TOKEN=$VITE_CHATWOOT_TOKEN
 # Construir la aplicación con optimizaciones de rendimiento
 RUN npm run build
 
-# ── Stage 2: Serve with optimized nginx ─────────────────────
-FROM nginx:alpine
+# ── Stage 2: Serve app + convert Word to PDF on the VPS ─────
+FROM node:22-bookworm-slim
 
-# Copiar archivos construidos
-COPY --from=builder /app/dist /usr/share/nginx/html
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice-writer \
+    fonts-liberation \
+    fonts-dejavu-core \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copiar configuración de nginx optimizada para rendimiento
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+WORKDIR /app
 
-# Configurar permisos y optimizaciones
-RUN chown -R nginx:nginx /usr/share/nginx/html && \
-    chmod -R 755 /usr/share/nginx/html
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_ANON_KEY
+ENV NODE_ENV=production
+ENV PORT=80
+ENV DIST_DIR=/app/dist
+ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL
+ENV VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY
 
-# Exponer puerto
+COPY --from=builder /app/dist /app/dist
+COPY server ./server
+COPY scripts/docxToPdfWord.ps1 ./scripts/docxToPdfWord.ps1
+
 EXPOSE 80
 
-# Comando para iniciar nginx
-CMD ["nginx", "-g", "daemon off;"]
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=40s \
+  CMD node -e "fetch('http://127.0.0.1/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "server/appServer.mjs"]

@@ -399,6 +399,16 @@ verify_jwt = false
 # dentro de la función (ver index.ts).
 verify_jwt = false
 
+[functions.gdoc-export-proxy]
+# Llamada desde el navegador con el JWT del usuario logueado; la función lo
+# verifica manualmente, igual que sheet-import-proxy.
+verify_jwt = false
+
+[functions.docx-pdf-proxy]
+# Convierte el Word generado a PDF con Google Drive. El JWT se verifica
+# dentro de la función, igual que gdoc-export-proxy.
+verify_jwt = false
+
 [edge_runtime]
 enabled = true
 # Supported request policies: `oneshot`, `per_worker`.

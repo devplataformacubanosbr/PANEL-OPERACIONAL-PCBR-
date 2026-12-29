@@ -48,7 +48,7 @@ export default function ClientViewRelateModal({
                       style={{ padding: '0.75rem 1rem', cursor: 'pointer', background: selectedId === c.id ? 'var(--color-primary)' : 'transparent', borderBottom: '1px solid rgba(255,255,255,0.05)', color: selectedId === c.id ? 'white' : 'var(--color-text-primary)', transition: 'background 0.2s', fontSize: '0.9rem' }}
                       onClick={() => onSelectId(c.id)}
                     >
-                      {c.nombre || 'Sin nombre'} ({c.cpf || 'Sin CPF'})
+                      {c.nombre || 'Sin nombre'} ({c.cpf || c.telefono || 'Sin CPF'})
                     </div>
                   ));
                 })()}

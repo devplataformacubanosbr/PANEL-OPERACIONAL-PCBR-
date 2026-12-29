@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { useGlobalAiChat } from '../context/GlobalAiChatContext';
 import { Sparkles, X, Send, Loader2, Trash2 } from 'lucide-react';
+import { renderChatMarkdown } from '../utils/chatMarkdown';
 
 // Scenarios for testing:
 // - getOverallStats / stats
@@ -367,11 +368,38 @@ export const GlobalAiChat = ({ isVisible = true, _currentView, onNavigateToClien
                     </button>
                   );
                 }
-                return <span key={pIdx}>{part}</span>;
+                return <span key={pIdx}>{renderChatMarkdown(part)}</span>;
               })}
             </div>
           );
         })}
+        {!isLoading && messages.length <= 1 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+            {[
+              '¿Qué clientes nuevos no tienen documentos?',
+              '¿Cuántos trámites pendientes hay?',
+              'Dame un resumen del panel',
+            ].map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                onClick={() => sendMessage(prompt)}
+                style={{
+                  textAlign: 'left',
+                  background: 'var(--color-bg-secondary)',
+                  color: 'var(--color-text-primary)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-md)',
+                  padding: '0.45rem 0.7rem',
+                  fontSize: '0.78rem',
+                  cursor: 'pointer',
+                }}
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        )}
         {isLoading && (
           <div
             style={{

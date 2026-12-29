@@ -246,12 +246,12 @@ export async function loadClientSignatures(clientId) {
 
   const { data: rels } = await supabase
     .from('relaciones_clientes')
-    .select('cliente_id_1, cliente_id_2, tipo_relacion')
-    .or(`cliente_id_1.eq.${clientId},cliente_id_2.eq.${clientId}`);
+    .select('cliente_id, cliente_relacionado_id, tipo_relacion')
+    .or(`cliente_id.eq.${clientId},cliente_relacionado_id.eq.${clientId}`);
 
   if (rels && rels.length > 0) {
     const relatedIds = [...new Set(
-      rels.map(r => (String(r.cliente_id_1) === String(clientId) ? r.cliente_id_2 : r.cliente_id_1)).filter(Boolean)
+      rels.map(r => (String(r.cliente_id) === String(clientId) ? r.cliente_relacionado_id : r.cliente_id)).filter(Boolean)
     )].slice(0, 6);
 
     for (const relId of relatedIds) {

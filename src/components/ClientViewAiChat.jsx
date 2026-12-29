@@ -1,5 +1,6 @@
 import React from 'react';
 import { Sparkles, X, Send, Loader2 } from 'lucide-react';
+import { renderChatMarkdown } from '../utils/chatMarkdown';
 
 export default function ClientViewAiChat({
   isOpen,
@@ -10,8 +11,14 @@ export default function ClientViewAiChat({
   onSend,
   isLoading,
   crmContext,
+  onQuickPrompt,
 }) {
   if (!isOpen) return null;
+
+  const quickPrompts = [
+    '¿Qué documentos tiene este cliente?',
+    'Resume el caso y lo que falta',
+  ];
 
   return (
     <div
@@ -53,10 +60,25 @@ export default function ClientViewAiChat({
               padding: '0.75rem 1rem', borderRadius: 'var(--radius-lg)', borderBottomRightRadius: msg.role === 'user' ? 0 : 'var(--radius-lg)', borderBottomLeftRadius: msg.role === 'assistant' ? 0 : 'var(--radius-lg)',
               fontSize: '0.875rem', lineHeight: 1.5, whiteSpace: 'pre-wrap'
             }}>
-              {msg.content}
+              {renderChatMarkdown(msg.content)}
             </div>
           </div>
         ))}
+        {!isLoading && messages.length <= 1 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+            {quickPrompts.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onQuickPrompt?.(prompt)}
+                style={{ justifyContent: 'flex-start', fontSize: '0.78rem', padding: '0.45rem 0.7rem' }}
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        )}
         {isLoading && (
           <div style={{ alignSelf: 'flex-start', background: 'var(--color-bg-elevated)', padding: '0.75rem 1rem', borderRadius: 'var(--radius-lg)', borderBottomLeftRadius: 0, display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
             <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />

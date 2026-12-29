@@ -1,8 +1,21 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Save, Loader2, Link as LinkIcon, FileText, AlertCircle, RefreshCw, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
+import PdfTemplateDesigner from './PdfTemplateDesigner';
+import { isWordTemplateRecord } from '../utils/googleDocTemplate';
 
-export default function TemplateEditorModal({ template, client, onClose, onSaved }) {
+function isWordTemplate(template) {
+  return isWordTemplateRecord(template);
+}
+
+export default function TemplateEditorModal(props) {
+  if (!isWordTemplate(props.template)) {
+    return <PdfTemplateDesigner {...props} />;
+  }
+  return <WordTemplateEditorModal {...props} />;
+}
+
+function WordTemplateEditorModal({ template, client, onClose, onSaved }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [pdfFields, setPdfFields] = useState([]);
@@ -28,7 +41,7 @@ export default function TemplateEditorModal({ template, client, onClose, onSaved
       try {
         const existingMappings = template.field_mappings || [];
         
-        const isWord = template.tipo_contenido === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || template.nombre.endsWith('.docx');
+        const isWord = isWordTemplate(template);
 
         if (template.tipo_contenido === 'application/pdf' || isWord) {
           let fields = [];
@@ -102,7 +115,7 @@ export default function TemplateEditorModal({ template, client, onClose, onSaved
           return { pdfFieldName: f.name, isCustomText: true, customValue: `[${f.name}]`, ...coords };
         });
 
-        const isWord = template.tipo_contenido === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || template.nombre.endsWith('.docx');
+        const isWord = isWordTemplate(template);
         
         if (isWord) {
            setPdfPreviewUrl(null);
@@ -369,13 +382,13 @@ export default function TemplateEditorModal({ template, client, onClose, onSaved
 
           {/* RIGHT: LIVE PDF PREVIEW (55%) */}
           <div style={{ width: '55%', background: '#f1f5f9', position: 'relative' }}>
-            {template.tipo_contenido === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || template.nombre.endsWith('.docx') ? (
+            {isWordTemplate(template) ? (
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--color-text-muted)', padding: '2rem', textAlign: 'center' }}>
                 <FileText size={64} style={{ opacity: 0.2, marginBottom: '1.5rem', color: 'var(--color-primary)' }} />
                 <h3 style={{ fontSize: '1.25rem', fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: '0.5rem' }}>Documento de Word</h3>
                 <p style={{ fontSize: '0.95rem', maxWidth: '350px', lineHeight: 1.5 }}>
-                  La vista previa en vivo no está disponible para archivos Word. 
-                  Mapea tus etiquetas en el panel izquierdo y haz clic en "Guardar Cambios".
+                  Mapeá las etiquetas en el panel izquierdo y guardá los cambios.
+                  Al generar, el documento sale en PDF.
                 </p>
               </div>
             ) : pdfPreviewUrl ? (

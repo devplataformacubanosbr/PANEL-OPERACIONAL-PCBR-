@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
 import { getConfigCamposClientes } from '../../services/clientesService';
+import { isOcrDumpField } from '../../utils/documentExtractionPolicy';
 import { Loader2, Save, Link, RefreshCw, AlertTriangle, Key, Eye, EyeOff } from 'lucide-react';
 import toast from 'react-hot-toast';
 
@@ -95,7 +96,7 @@ export default function KommoSettings() {
         ...LOCAL_FIXED_FIELDS.map(f => ({ ...f, type: 'fixed', group: f.group || 'Campos Principales' })),
         // Los campos dinámicos no tienen columna propia, así que no restringimos
         // por `entity`: se ofrecen igual en el mapeo de contactos y de leads.
-        ...customFields.map(f => ({ id: f.identificador, name: f.nombre_campo, type: 'json', group: 'Campos Personalizados' })),
+        ...customFields.filter(f => !isOcrDumpField(f)).map(f => ({ id: f.identificador, name: f.nombre_campo, type: 'json', group: 'Campos Personalizados' })),
       ];
       setLocalFields(allLocalFields);
 

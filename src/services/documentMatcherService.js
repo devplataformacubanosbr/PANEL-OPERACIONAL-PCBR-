@@ -52,8 +52,11 @@ const ALIAS_MAP = {
   ],
   'COMPROBANTE DE RESIDENCIA': [
     'COMPROBANTE DE RESIDENCIA', 'COMPROBANTE RESIDENCIA', 'COMPROVANTE DE RESIDENCIA',
-    'RESIDENCIA', 'DOMICILIO', 'COMPROBANTE DE DOMICILIO', 'COMPROVANTE RESIDENCIA',
-    'COMPROBANTE', 'COMPROVANTE'
+    'RESIDENCIA', 'DOMICILIO', 'COMPROBANTE DE DOMICILIO', 'COMPROVANTE RESIDENCIA'
+  ],
+  'COMPROBANTE DE PAGO': [
+    'COMPROBANTE DE PAGO', 'COMPROVANTE DE PAGAMENTO', 'COMPROBANTE PIX', 'COMPROVANTE PIX',
+    'PIX', 'BOLETO', 'TRANSFERENCIA', 'RECIBO DE PAGO', 'PAGAMENTO', 'COMPROBANTE_PAGO'
   ],
   'FOTO 3X4': [
     'FOTO 3X4', 'FOTO 3 X 4', 'FOTO TIPO CARNET', 'FOTO CARNET', 'FOTO DE FRENTE', 'FOTO PERFIL', 'FOTO'
@@ -76,6 +79,8 @@ const ALIAS_MAP = {
 export function isValidForMerge(doc) {
   if (!doc) return false;
   if (doc.estado === 'rechazado') return false;
+  if (doc.estado && doc.estado !== 'verificado') return false;
+  if (doc.verificado === false) return false;
 
   // Documentos marcados como borrosos nunca deben entrar
   const name = (doc.nombre_archivo || '').toLowerCase();

@@ -32,6 +32,7 @@ import { GlobalBotListener } from '../components/GlobalBotListener';
 import { GlobalAgendamientoListener } from '../components/GlobalAgendamientoListener';
 import { GlobalDocumentoUnicoListener } from '../components/GlobalDocumentoUnicoListener';
 import { GlobalIncomingDocumentListener } from '../components/GlobalIncomingDocumentListener';
+import { GlobalDocumentRescueListener } from '../components/GlobalDocumentRescueListener';
 
 // Views
 
@@ -276,6 +277,7 @@ export default function AppLayout() {
         <GlobalAgendamientoListener />
         <GlobalDocumentoUnicoListener />
         <GlobalIncomingDocumentListener />
+        <GlobalDocumentRescueListener />
         <GlobalAiChat isVisible={currentView !== 'client'} currentView={currentView} onNavigateToClient={navigateToClientTracked} />
         <Suspense fallback={null}>
           <AutonomousAgentModal />
